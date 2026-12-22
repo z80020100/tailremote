@@ -4,6 +4,37 @@ import os
 import XCTest
 @testable import TailRemote
 
+private extension TCPClient {
+    /// Sends one masked WebSocket frame as a browser does.
+    func sendFrame(opcode: UInt8, _ payload: [UInt8] = []) throws {
+        let mask: [UInt8] = [0x12, 0x34, 0x56, 0x78]
+        var frame = Data([0x80 | opcode, 0x80 | UInt8(payload.count)] + mask)
+        frame.append(contentsOf: payload.enumerated().map { $1 ^ mask[$0 & 3] })
+        try write(frame)
+    }
+
+    /// Reads one WebSocket frame from the host.
+    func frame() throws -> (opcode: UInt8, payload: Data) {
+        let head = try take(2)
+        var length = Int(head[1] & 0x7F)
+        if length == 126 {
+            length = try take(2).reduce(0) { $0 << 8 | Int($1) }
+        } else if length == 127 {
+            length = try take(8).reduce(0) { $0 << 8 | Int($1) }
+        }
+        return (head[0] & 0x0F, try take(length))
+    }
+
+    /// Reads the next frame that is not a ping and answers each ping on the way.
+    func message() throws -> Data {
+        while true {
+            let next = try frame()
+            guard next.opcode == 0x9 else { return next.payload }
+            try sendFrame(opcode: 0xA)
+        }
+    }
+}
+
 final class StreamSocketTests: XCTestCase {
     private let socketPath = "/api/sessions/fixture/socket"
     private var server: HostHTTPServer!
@@ -52,6 +83,13 @@ final class StreamSocketTests: XCTestCase {
         try client.write(upgradeRequest())
         XCTAssertEqual(try client.response().status, 101)
         return client
+    }
+
+    /// Runs blocking socket calls off the main actor so that the session can serve them.
+    private func offMain<T>(_ body: @escaping () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global().async { continuation.resume(with: Result(catching: body)) }
+        }
     }
 
     func testHandshakeHandsTheConnectionToTheHandler() async throws {
@@ -124,5 +162,110 @@ final class StreamSocketTests: XCTestCase {
         XCTAssertThrowsError(try { while true { _ = try client.take(65536) } }()) { error in
             XCTAssertFalse("\(error)".hasPrefix("recv: " + String(cString: strerror(EAGAIN))), "the host left the socket open")
         }
+    }
+
+    @MainActor
+    private func startStreamSession() async throws -> TailRTCSession {
+        let session = try TailRTCSession(useSystemAudioCapture: false)
+        _ = try await session.negotiateOffer(
+            MediaTransportOfferOptions(sdp: nil, fps: 30, hostIPs: ["127.0.0.1"]), onNegotiated: nil
+        )
+        XCTAssertTrue(session.awaitsStream)
+        try await start { @MainActor stream in await session.serveStream(stream) }
+        return session
+    }
+
+    @MainActor
+    func testStreamSessionCarriesMessagesOverTheSocket() async throws {
+        let session = try await startStreamSession()
+        defer { session.close() }
+        let connected = XCTestExpectation(description: "connected")
+        let received = XCTestExpectation(description: "viewer message")
+        let keyframe = XCTestExpectation(description: "keyframe request")
+        let disconnected = XCTestExpectation(description: "disconnected")
+        session.onConnected = { connected.fulfill() }
+        session.onDataChannelMessage = { data in
+            XCTAssertEqual(data, Data([7, 8, 9]))
+            received.fulfill()
+        }
+        session.onKeyframeRequest = { keyframe.fulfill() }
+        session.onDisconnected = { disconnected.fulfill() }
+
+        let client = try await offMain { try self.connect() }
+        await fulfillment(of: [connected], timeout: 5)
+        XCTAssertFalse(session.awaitsStream)
+
+        XCTAssertTrue(session.sendDataChannelText("hello"))
+        let text = try await offMain { try client.message() }
+        XCTAssertEqual(text, Data([0x02]) + Data("hello".utf8))
+        XCTAssertTrue(session.sendDataChannelBinary(Data([1, 2, 3])))
+        let binary = try await offMain { try client.message() }
+        XCTAssertEqual(binary, Data([0x03, 1, 2, 3]))
+
+        try await offMain {
+            try client.sendFrame(opcode: 0x2, [0x03, 7, 8, 9])
+            try client.sendFrame(opcode: 0x2, [0x05])
+        }
+        await fulfillment(of: [received, keyframe], timeout: 5)
+
+        client.close()
+        await fulfillment(of: [disconnected], timeout: 5)
+    }
+
+    @MainActor
+    func testClosingTheSessionDeliversItsLastMessageAndEndsTheSocket() async throws {
+        let session = try await startStreamSession()
+        defer { session.close() }
+        let connected = XCTestExpectation(description: "connected")
+        session.onConnected = { connected.fulfill() }
+        let client = try await offMain { try self.connect() }
+        await fulfillment(of: [connected], timeout: 5)
+
+        // The backlog exceeds the socket buffers and cannot leave before the client reads.
+        let backlog = Data(repeating: 0xAB, count: 200 * 1024)
+        for _ in 0..<40 {
+            XCTAssertTrue(session.sendDataChannelBinary(backlog))
+        }
+        // The host tells a replaced viewer why its session ends just before it closes the session.
+        XCTAssertTrue(session.sendDataChannelText("session-replaced"))
+        session.close()
+        let last = try await offMain { () -> Data in
+            for _ in 0..<40 {
+                // A viewer acks each frame that it reads while the host closes.
+                try client.sendFrame(opcode: 0x2, [0x06, 0, 0, 0, 0])
+                XCTAssertEqual(try client.message().count, backlog.count + 1)
+            }
+            return try client.message()
+        }
+        XCTAssertEqual(last, Data([0x02]) + Data("session-replaced".utf8))
+        let ended = try await offMain { client.readable(milliseconds: 5000) && (try? client.take(1)) == nil }
+        XCTAssertTrue(ended)
+    }
+
+    @MainActor
+    func testStreamSessionEndsOnlyWhenTheViewerStopsAnsweringPings() async throws {
+        let session = try await startStreamSession()
+        defer { session.close() }
+        let disconnected = XCTestExpectation(description: "disconnected")
+        let isDisconnected = OSAllocatedUnfairLock(initialState: false)
+        session.onDisconnected = {
+            isDisconnected.withLock { $0 = true }
+            disconnected.fulfill()
+        }
+        let client = try await offMain { try self.connect() }
+
+        // The host must outlive its 7.5 s inactivity timeout while pongs arrive.
+        try await offMain {
+            let deadline = Date().addingTimeInterval(9)
+            while Date() < deadline {
+                XCTAssertEqual(try client.frame().opcode, 0x9)
+                try client.sendFrame(opcode: 0xA)
+            }
+        }
+        XCTAssertFalse(isDisconnected.withLock { $0 })
+
+        // The socket stays open and silent from here.
+        await fulfillment(of: [disconnected], timeout: 12)
+        client.close()
     }
 }

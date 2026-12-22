@@ -74,6 +74,7 @@ final class TailRTCSession {
     @MainActor private var negotiatedHostIPs: [String] = []
     @MainActor private var livenessTask: Task<Void, Never>?
     @MainActor private var lastInboundActivityNs: UInt64 = 0
+    @MainActor private var streamConnection: HTTPUpgradedStream?
     @MainActor var systemAudioOutput: TailRTCSystemAudioOutput?
     @MainActor var systemAudioCaptureTask: Task<SCStream, Error>?
 
@@ -126,11 +127,13 @@ final class TailRTCSession {
     let encodeLock = NSLock()
     let packetizeLock = NSLock()
     let audioLock = NSLock()
+    let streamLock = NSLock()
     let stateLock = OSAllocatedUnfairLock(initialState: SessionState())
     let statsLock = OSAllocatedUnfairLock(initialState: VideoStats())
     var isClosed = false
     var packetizeRTC: OpaquePointer?
     var audioRTC: OpaquePointer?
+    var streamRTC: OpaquePointer?
     var opusEncoder: AudioToolboxOpusEncoder?
     var audioRtpTimestamp: UInt32 = 0
     var lastAudioHostTimeNs: UInt64 = 0
@@ -393,6 +396,11 @@ final class TailRTCSession {
                     continue
                 }
 
+                // A stream viewer answers each ping. Its silence counts from the first one after handleConnectedFromC().
+                if self.connected, tailrtc_stream_ping(activeRTC) == 0 {
+                    sawPeerRTCP = true
+                }
+
                 let feedback = st.pli_count &+ st.fir_count &+ st.nack_count
                 if st.rtcp_rr_received != lastRtcpRR || feedback != lastFeedback {
                     if st.rtcp_rr_received > 0 {
@@ -489,11 +497,18 @@ final class TailRTCSession {
             tailrtc_set_bitrate_limits(rtc, 300_000, UInt32(capBps))
         }
 
-        let (rc, answerSDP) = Self.callOfferAPI(offerSDP: options.sdp, hostIPs: options.hostIPs) { offerPtr, ips, count, buf, cap in
-            tailrtc_handle_offer(rtc, offerPtr, ips, count, buf, cap)
-        }
-        guard rc == 0 else {
-            throw MediaError("TailRTC failed to negotiate SDP offer (rc=\(rc)).")
+        let answerSDP: String
+        if let offerSDP = options.sdp {
+            let (rc, sdp) = Self.callOfferAPI(offerSDP: offerSDP, hostIPs: options.hostIPs) { offerPtr, ips, count, buf, cap in
+                tailrtc_handle_offer(rtc, offerPtr, ips, count, buf, cap)
+            }
+            guard rc == 0 else {
+                throw MediaError("TailRTC failed to negotiate SDP offer (rc=\(rc)).")
+            }
+            answerSDP = sdp
+        } else {
+            streamLock.withLock { streamRTC = rtc }
+            answerSDP = ""
         }
 
         var stats = tailrtc_stats_t()
@@ -580,6 +595,48 @@ final class TailRTCSession {
         }
 
         return answerSDP
+    }
+
+    /// True while a stream-mode session waits for its viewer connection.
+    @MainActor
+    var awaitsStream: Bool {
+        !closed && streamConnection == nil && streamLock.withLock { streamRTC != nil }
+    }
+
+    /// Carries a stream-mode session over the viewer connection until either side ends it.
+    @MainActor
+    func serveStream(_ connection: HTTPUpgradedStream) async {
+        guard awaitsStream, let rtc else { return }
+        // The engine keeps this pointer until tailrtc_destroy(). The session must hold the connection that long.
+        streamConnection = connection
+        var io = tailrtc_stream_io_t(
+            user_data: Unmanaged.passUnretained(connection).toOpaque(),
+            write: { userData, data, len in
+                guard let userData else { return -1 }
+                let connection = Unmanaged<HTTPUpgradedStream>.fromOpaque(userData).takeUnretainedValue()
+                return connection.write(UnsafeRawBufferPointer(start: data, count: len)) ? 0 : -1
+            }
+        )
+        guard tailrtc_start_stream(rtc, &io) == 0 else { return }
+        await receiveStream(from: connection)
+        // The engine reports only an end that the viewer framed. A lost connection ends here.
+        if connected {
+            handleDisconnectedFromC()
+        }
+    }
+
+    private func receiveStream(from connection: HTTPUpgradedStream) async {
+        while let data = await connection.receive() {
+            // tailrtc_destroy() must not run during a receive call. close() takes this lock first.
+            let rc: Int32 = streamLock.withLock {
+                // A closed session reads on so that its last messages can leave before the connection ends.
+                guard let rtc = streamRTC else { return 0 }
+                return data.withUnsafeBytes {
+                    tailrtc_stream_receive(rtc, $0.bindMemory(to: UInt8.self).baseAddress, $0.count)
+                }
+            }
+            if rc < 0 { return }
+        }
     }
 
     @MainActor
@@ -745,6 +802,10 @@ final class TailRTCSession {
         packetizeLock.withLock {
             packetizeRTC = nil
         }
+        streamLock.withLock {
+            streamRTC = nil
+        }
+        streamConnection?.close()
         let activeRTC = rtc
         rtc = nil
         callbackBox?.detach()

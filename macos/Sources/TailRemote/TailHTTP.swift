@@ -198,6 +198,13 @@ final class HTTPUpgradedStream: @unchecked Sendable {
         })
         return true
     }
+
+    /// Sends the queued bytes and then the end of the stream. receive() returns nil when the peer closes its side or after two seconds.
+    func close() {
+        // The connection stays open because a close with unread peer bytes resets it and drops the queued bytes.
+        connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in })
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2) { [connection] in connection.cancel() }
+    }
 }
 
 actor TailHTTPServer {

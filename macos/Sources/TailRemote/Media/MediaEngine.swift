@@ -3,7 +3,8 @@ import CoreGraphics
 import Foundation
 
 struct MediaTransportOfferOptions {
-    var sdp: String
+    /// nil selects stream mode. That mode carries the session over a WebSocket in place of WebRTC.
+    var sdp: String?
     var fps: Int
     var maxBitrateMbps: Int? = nil
     var codec: String? = nil
