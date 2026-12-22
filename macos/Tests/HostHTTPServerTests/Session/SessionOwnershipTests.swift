@@ -210,4 +210,57 @@ final class SessionOwnershipTests: XCTestCase {
         XCTAssertEqual(localDeleteSecond.status, 200)
         XCTAssertEqual(host.media.sessionCount, 0)
     }
+
+    @MainActor
+    func testStreamOfferOpensASocketOnlyForItsOwner() async throws {
+        let host = HostController()
+        let token = "A3K9M7"
+        host.directConfig = DirectNetworkConfig(enabled: true, port: 7444, token: token)
+        defer { host.media.endDirectViewers() }
+
+        guard let displayID = host.displays.list().first?["id"] as? String else {
+            throw XCTSkip("No display available for offer test")
+        }
+
+        let peerA = "203.0.113.5"
+        func offer(_ fields: [String: Any]) async throws -> HostResponse {
+            let payload = fields.merging(["displayID": displayID, "fps": 30, "audio": false]) { field, _ in field }
+            return await host.handle(HostRequest(
+                method: "POST", path: "/api/offer", body: try JSONSerialization.data(withJSONObject: payload),
+                local: false, direct: true, directToken: token,
+                clientIP: peerA, hostHeader: "192.168.1.10:7444"
+            ))
+        }
+        func socket(_ sessionID: String, from clientIP: String) async -> HostResponse {
+            await host.handle(HostRequest(
+                method: "GET", path: "/api/sessions/\(sessionID)/socket", body: Data(),
+                local: false, direct: true, directToken: token,
+                clientIP: clientIP, hostHeader: "192.168.1.10:7444"
+            ))
+        }
+
+        let noTransport = try await offer([:])
+        XCTAssertEqual(noTransport.status, 400)
+        let unknownTransport = try await offer(["transport": "carrier-pigeon"])
+        XCTAssertEqual(unknownTransport.status, 400)
+
+        let accepted = try await offer(["transport": "stream"])
+        XCTAssertEqual(accepted.status, 200)
+        let answer = try parseJSON(accepted.body)
+        let sessionID = try XCTUnwrap(answer["sessionID"] as? String)
+        XCTAssertNil(answer["sdp"])
+
+        let stranger = await socket(sessionID, from: "203.0.113.9")
+        XCTAssertEqual(stranger.status, 403)
+        XCTAssertNil(stranger.upgrade)
+        let owner = await socket(sessionID, from: peerA)
+        XCTAssertEqual(owner.status, 101)
+        XCTAssertNotNil(owner.upgrade)
+
+        let webrtcID = try await createDirectSession(host: host, token: token, displayID: displayID, clientIP: peerA)
+        let webrtcSocket = await socket(webrtcID, from: peerA)
+        XCTAssertEqual(webrtcSocket.status, 404)
+        let missing = await socket(UUID().uuidString, from: peerA)
+        XCTAssertEqual(missing.status, 404)
+    }
 }

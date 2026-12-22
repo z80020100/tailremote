@@ -137,7 +137,7 @@ extension HostController {
     }
 
     private struct ParsedOffer {
-        let sdp: String
+        let sdp: String?
         let display: CGDirectDisplayID
         let fps: Int
         let audio: Bool
@@ -156,7 +156,9 @@ extension HostController {
     private func parseOffer(_ req: HostRequest) throws -> ParsedOffer {
         PlatformPower.wakeDisplay()
         let o = try JSONObject.decode(req.body)
-        guard let sdp = o["sdp"] as? String,
+        let stream = try JSONObject.optString(o, "transport") == "stream"
+        let sdp = stream ? nil : o["sdp"] as? String
+        guard stream || sdp != nil,
               let displayID = o["displayID"] as? String,
               let fps = JSONObject.int(o, "fps"),
               let audio = JSONObject.bool(o, "audio") else {
@@ -236,7 +238,7 @@ extension HostController {
                 ownerClientIP: Self.normalizeClientIP(req.clientIP),
                 switchDirection: parsed.switchDirection, clientID: parsed.clientID, trace: parsed.trace
             )
-            return ["sessionID": result.sessionID, "sdp": result.sdp]
+            return parsed.sdp == nil ? ["sessionID": result.sessionID] : ["sessionID": result.sessionID, "sdp": result.sdp]
         } catch {
             media.lastSessionError = error.localizedDescription
             throw error
@@ -297,6 +299,18 @@ extension HostController {
             return [:] as [String: String]
         }
         throw PlatformError("Unknown endpoint.", status: 404)
+    }
+
+    @inline(never)
+    func handleSessionSocket(_ req: HostRequest) throws -> HostResponse {
+        let parts = req.path.split(separator: "/")
+        guard parts.count == 4 else { throw PlatformError("Unknown endpoint.", status: 404) }
+        let sessionID = String(parts[2])
+        try authorizeSessionAccess(req, sessionID: sessionID)
+        guard let serve = media.streamSocket(sessionID: sessionID) else {
+            throw PlatformError("Session closed.", status: 404)
+        }
+        return HostResponse(status: 101, headers: [:], upgrade: serve)
     }
 
     @inline(never)

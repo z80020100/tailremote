@@ -264,6 +264,8 @@ final class HostController {
                 response = try await handleOffer(req)
             case ("POST", let p) where p.hasPrefix("/api/sessions/"):
                 response = try await handleSessionPost(req)
+            case ("GET", let p) where p.hasPrefix("/api/sessions/") && p.hasSuffix("/socket"):
+                return try handleSessionSocket(req)
             case ("GET", let p) where p.hasPrefix("/api/sessions/") && p.hasSuffix("/stats"):
                 let path = p.split(separator: "/")
                 guard path.count == 4 else {

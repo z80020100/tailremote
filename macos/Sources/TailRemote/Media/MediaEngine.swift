@@ -217,7 +217,7 @@ final class MediaEngine {
         return .forbidden
     }
 
-    func answer(sdp: String, displayID: CGDirectDisplayID, fps: Int, maxBitrateMbps: Int? = nil, showCursor: Bool = false, codec: String?,
+    func answer(sdp: String?, displayID: CGDirectDisplayID, fps: Int, maxBitrateMbps: Int? = nil, showCursor: Bool = false, codec: String?,
                 preferredCodec: String? = nil, hevcLevel: Int? = nil, maxCaptureSize: (width: Int, height: Int)? = nil, audio: Bool, hostIPs: [String], viewer: TSAccess.Node?, direct: Bool = false, ownerClientIP: String? = nil, switchDirection: Bool, clientID: String? = nil, trace: Bool = false) async throws -> (sessionID: String, sdp: String) {
         let id = UUID().uuidString
         let transport = try backend.makeSession()
@@ -285,6 +285,12 @@ final class MediaEngine {
             close(sessionID: id)
             throw error
         }
+    }
+
+    /// Returns the handler that carries a stream-mode session over its viewer connection.
+    func streamSocket(sessionID: String) -> (@Sendable (HTTPUpgradedStream) async -> Void)? {
+        guard let transport = sessions[sessionID]?.transport, transport.awaitsStream else { return nil }
+        return { @MainActor connection in await transport.serveStream(connection) }
     }
 
     func updateStream(sessionID: String, maxBitrateMbps: Int?, updateBitrate: Bool, fps: Int?, showCursor: Bool? = nil) async throws -> Bool {
