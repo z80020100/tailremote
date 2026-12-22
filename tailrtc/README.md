@@ -31,7 +31,7 @@ tailrtc/
 │   ├── bwe.c                # Pure C11 TWCC feedback parser + Trendline GCC bandwidth estimator
 │   ├── sctp.c               # Pure C11 SCTP-over-DTLS (RFC 4960/9260) + DCEP (RFC 8832)
 │   └── slab.c               # Pre-allocated 4-byte-aligned 1024-slot lock-free SPSC TX slab ring
-└── tests/                   # 8 standalone C11 unit & adversarial tests (ASan + UBSan + Release)
+└── tests/                   # 9 standalone C11 unit & adversarial tests (ASan + UBSan + Release)
 ```
 
 ## Release Benchmark vs. `WebRTC M158`
