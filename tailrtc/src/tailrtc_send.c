@@ -141,6 +141,9 @@ int tailrtc_send_video_frame_ex(tailrtc_t *rtc, const tailrtc_video_frame_t *fra
     if (!rtc || !frame || !frame->data || frame->len == 0) {
         return -1;
     }
+    if (atomic_load_explicit(&rtc->stream, memory_order_acquire)) {
+        return tailrtc_stream_send_video(rtc, frame, tailrtc_now_ms());
+    }
     if (!atomic_load_explicit(&rtc->connected, memory_order_acquire) ||
         !atomic_load_explicit(&rtc->video_enabled, memory_order_acquire)) {
         return 0;
@@ -229,6 +232,9 @@ int tailrtc_send_video_frame_ex(tailrtc_t *rtc, const tailrtc_video_frame_t *fra
 
 static int send_datachannel_impl(tailrtc_t *rtc, const uint8_t *data, size_t len, bool is_binary)
 {
+    if (rtc && atomic_load_explicit(&rtc->stream, memory_order_acquire)) {
+        return tailrtc_stream_send_message(rtc, data, len, is_binary);
+    }
     if (!rtc || !rtc->sctp || (!data && len > 0)) {
         return -1;
     }

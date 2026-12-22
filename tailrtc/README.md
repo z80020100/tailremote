@@ -30,8 +30,9 @@ tailrtc/
 │   ├── rtp_rtcp.c           # RFC 6184 H.264, RFC 7798 HEVC, RFC 4588 RTX, RFC 8285 playout-delay/TWCC, RTCP SR/NACK/PLI
 │   ├── bwe.c                # Pure C11 TWCC feedback parser + Trendline GCC bandwidth estimator
 │   ├── sctp.c               # Pure C11 SCTP-over-DTLS (RFC 4960/9260) + DCEP (RFC 8832)
-│   └── slab.c               # Pre-allocated 4-byte-aligned 1024-slot lock-free SPSC TX slab ring
-└── tests/                   # 9 standalone C11 unit & adversarial tests (ASan + UBSan + Release)
+│   ├── slab.c               # Pre-allocated 4-byte-aligned 1024-slot lock-free SPSC TX slab ring
+│   └── tailrtc_stream.c     # Stream mode for TCP-only viewers: WebSocket framing, ack-driven frame dropping & bitrate
+└── tests/                   # 10 standalone C11 unit & adversarial tests (ASan + UBSan + Release)
 ```
 
 ## Release Benchmark vs. `WebRTC M158`
@@ -56,14 +57,14 @@ Requires CMake 3.16+. Either build the minimal macOS 13.0 Mbed TLS 3.6.4 subset 
 # Debug + ASan + UBSan (-Wall -Wextra -Werror)
 cmake -S tailrtc -B /tmp/tailrtc-dbg -DCMAKE_BUILD_TYPE=Debug -DTAILRTC_ENABLE_SANITIZERS=ON
 cmake --build /tmp/tailrtc-dbg -j
-for t in test_sdp test_stun test_rtp_packetizer test_dtls_srtp test_bwe test_sctp test_session; do
+for t in test_sdp test_stun test_rtp_packetizer test_dtls_srtp test_bwe test_sctp test_session test_stream; do
   UBSAN_OPTIONS=halt_on_error=1 "/tmp/tailrtc-dbg/$t"
 done
 
 # Release (-DNDEBUG -Wall -Wextra -Werror)
 cmake -S tailrtc -B /tmp/tailrtc-rel -DCMAKE_BUILD_TYPE=Release
 cmake --build /tmp/tailrtc-rel -j
-for t in test_sdp test_stun test_rtp_packetizer test_dtls_srtp test_bwe test_sctp test_session; do
+for t in test_sdp test_stun test_rtp_packetizer test_dtls_srtp test_bwe test_sctp test_session test_stream; do
   "/tmp/tailrtc-rel/$t"
 done
 ```

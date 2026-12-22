@@ -160,6 +160,7 @@ void tailrtc_free_resources(tailrtc_t *rtc)
         tailrtc_sctp_destroy(rtc->sctp);
         rtc->sctp = NULL;
     }
+    tailrtc_stream_free(atomic_exchange_explicit(&rtc->stream, NULL, memory_order_acq_rel));
     if (rtc->dtls) {
         tailrtc_dtls_destroy(rtc->dtls);
         rtc->dtls = NULL;
@@ -235,6 +236,7 @@ tailrtc_t *tailrtc_create(const tailrtc_config_t *config)
 
     atomic_init(&rtc->tailscale_only, rtc->config.tailscale_only ? 1 : 0);
     atomic_init(&rtc->srtp, NULL);
+    atomic_init(&rtc->stream, NULL);
     atomic_init(&rtc->peer_max_dc_msg_size, 65536u);
     atomic_init(&rtc->audio_head, 0);
     atomic_init(&rtc->audio_tail, 0);
@@ -496,7 +498,7 @@ int tailrtc_handle_offer(tailrtc_t *rtc,
     if (!rtc || !offer_sdp || !host_ips || host_ip_count == 0 || !answer_buf || answer_cap < 256) {
         return -1;
     }
-    if (rtc->has_offer) {
+    if (rtc->has_offer || atomic_load_explicit(&rtc->stream, memory_order_acquire)) {
         return -2;
     }
 

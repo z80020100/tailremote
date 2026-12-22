@@ -423,6 +423,7 @@ void tailrtc_rtcp_parse_compound(const uint8_t *pkt,
 #define TAILRTC_SCTP_MAX_MSG_SIZE 262144u
 
 typedef struct tailrtc_sctp_s tailrtc_sctp_t;
+typedef struct tailrtc_stream_s tailrtc_stream_t;
 
 typedef int (*tailrtc_sctp_send_cb_t)(void *ctx, const uint8_t *buf, size_t len);
 typedef void (*tailrtc_sctp_dc_open_cb_t)(void *ctx, uint16_t stream_id, const char *label);
@@ -541,6 +542,7 @@ struct tailrtc_s {
     tailrtc_sctp_t *sctp;
     _Atomic uint32_t peer_max_dc_msg_size;
     _Atomic(tailrtc_srtp_t *) srtp;
+    _Atomic(tailrtc_stream_t *) stream;
 
     tailrtc_rtp_sender_t rtp_sender;
     tailrtc_rtp_sender_t audio_rtp_sender;
@@ -664,6 +666,12 @@ void tailrtc_update_playout_delay(tailrtc_t *rtc, double rtt_ms);
 void tailrtc_handle_rtcp_packet(tailrtc_t *rtc, uint8_t *rx_buf, size_t len);
 void tailrtc_drain_audio_ring(tailrtc_t *rtc);
 int tailrtc_drain_tx_slab(tailrtc_t *rtc);
+
+/* Stream mode over a host-owned byte stream (tailrtc_stream.c) */
+void tailrtc_stream_free(tailrtc_stream_t *stream);
+int tailrtc_stream_send_video(tailrtc_t *rtc, const tailrtc_video_frame_t *frame, uint64_t now_ms);
+int tailrtc_stream_send_message(tailrtc_t *rtc, const uint8_t *data, size_t len, bool is_binary);
+int tailrtc_stream_receive_at(tailrtc_t *rtc, const uint8_t *data, size_t len, uint64_t now_ms);
 
 /* ---- Utility ---- */
 uint64_t tailrtc_now_ms(void);

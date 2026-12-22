@@ -166,6 +166,53 @@ int tailrtc_send_audio_packet(tailrtc_t *rtc,
  */
 int tailrtc_send_video_frame_ex(tailrtc_t *rtc, const tailrtc_video_frame_t *frame);
 
+typedef struct tailrtc_stream_io_s {
+    void *user_data;
+    /*
+     * Queues bytes for the viewer in call order and must not call back into TailRTC.
+     * Returns 0 or a negative value once the stream is closed.
+     */
+    int (*write)(void *user_data, const uint8_t *data, size_t len);
+} tailrtc_stream_io_t;
+
+/*
+ * Starts stream mode in place of tailrtc_handle_offer() for a viewer that cannot
+ * use ICE/UDP. Video frames and DataChannel messages travel as WebSocket binary
+ * frames over a reliable byte stream that the host owns (an upgraded HTTP connection).
+ * The session reports H.264 as its negotiated codec and the host must send H.264.
+ * Viewer acks drive frame dropping and on_target_bitrate. tailrtc_send_video_frame_ex()
+ * then returns 1 for a sent frame, 0 when it needs a keyframe first, and negative
+ * while it drops frames for a congested viewer or after the stream closed.
+ * on_request_keyframe fires when the viewer has caught up and frames can flow again.
+ * Fires on_connected, on_datachannel_open("input") and on_target_bitrate before it returns.
+ * Returns 0 on success, negative error code on failure.
+ */
+int tailrtc_start_stream(tailrtc_t *rtc, const tailrtc_stream_io_t *io);
+
+/*
+ * Feeds bytes received from the viewer in any chunking. Call from one thread.
+ * Callbacks fire on that thread. tailrtc_destroy() must not run during this call.
+ * Of the callbacks only on_disconnected may call it.
+ * on_disconnected fires only from this function. A host must end the session
+ * itself when its write failed or when its connection ended.
+ * Returns 0 or a negative value when the viewer closed the stream or broke the framing.
+ */
+int tailrtc_stream_receive(tailrtc_t *rtc, const uint8_t *data, size_t len);
+
+/*
+ * Sends a WebSocket ping to the viewer. Each pong from the viewer adds one to
+ * rtcp_rr_received in tailrtc_get_stats(). A host that calls this on a timer can
+ * then detect a silent viewer as it does for a WebRTC viewer.
+ * Returns 0 on success, negative error code on failure.
+ */
+int tailrtc_stream_ping(tailrtc_t *rtc);
+
+/*
+ * Writes the Sec-WebSocket-Accept value for a Sec-WebSocket-Key into out.
+ * Returns 0 on success, negative on error.
+ */
+int tailrtc_stream_accept_key(const char *key, char out[29]);
+
 /*
  * Copies current transport statistics into *out. Thread-safe.
  */
