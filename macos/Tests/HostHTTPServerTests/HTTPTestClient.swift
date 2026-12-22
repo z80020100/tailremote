@@ -80,7 +80,7 @@ final class TCPClient {
         buffer.append(contentsOf: bytes.prefix(count))
     }
 
-    private func take(_ count: Int) throws -> Data {
+    func take(_ count: Int) throws -> Data {
         while buffer.count < count { try receive() }
         let result = Data(buffer.prefix(count))
         buffer.removeFirst(count)

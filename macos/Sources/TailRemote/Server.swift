@@ -1,4 +1,5 @@
 import CoreGraphics
+import CTailRTC
 import Darwin
 import Foundation
 import ImageIO
@@ -42,12 +43,16 @@ struct HostResponse: Sendable {
     let headers: [String: String]
     var body = Data()
     var file: HTTPFileBody?
+    /// Takes over the connection after a 101 response and returns when the stream ends.
+    var upgrade: (@Sendable (HTTPUpgradedStream) async -> Void)?
 
-    init(status: Int, headers: [String: String], body: Data = Data(), file: HTTPFileBody? = nil) {
+    init(status: Int, headers: [String: String], body: Data = Data(), file: HTTPFileBody? = nil,
+         upgrade: (@Sendable (HTTPUpgradedStream) async -> Void)? = nil) {
         self.status = status
         self.headers = headers
         self.body = body
         self.file = file
+        self.upgrade = upgrade
     }
 
     @inline(never)
@@ -348,6 +353,29 @@ actor HostHTTPServer {
         return actual.lowercased() == expected.lowercased()
     }
 
+    /// Completes the RFC 6455 opening handshake for a response that takes over the connection.
+    private func webSocketResponse(_ response: HostResponse, to request: HTTPRequest, origin: String) -> HostResponse {
+        let headers = request.headers
+        // Only the origin tells a cross-site page apart because a browser sends cookies with any WebSocket.
+        guard originMatches(headers["origin"], expected: origin) else {
+            return .error("Open this action from TailRemote.", status: 403)
+        }
+        let connectionOptions = headers["connection"]?.lowercased().split(separator: ",") ?? []
+        var accept = [CChar](repeating: 0, count: 29)
+        guard headers["upgrade"]?.lowercased() == "websocket",
+              connectionOptions.contains(where: { $0.trimmingCharacters(in: .whitespaces) == "upgrade" }),
+              headers["sec-websocket-version"] == "13",
+              let key = headers["sec-websocket-key"],
+              tailrtc_stream_accept_key(key, &accept) == 0 else {
+            return .error("WebSocket required.", status: 426, extraHeaders: [
+                "Upgrade": "websocket", "Connection": "Upgrade", "Sec-WebSocket-Version": "13"
+            ])
+        }
+        return HostResponse(status: 101, headers: [
+            "upgrade": "websocket", "connection": "Upgrade", "sec-websocket-accept": String(cString: accept)
+        ], upgrade: response.upgrade)
+    }
+
     // MARK: - Shared File & API Handlers
 
     private nonisolated func handleFileUpload(_ request: HTTPRequest) async -> HostResponse {
@@ -509,7 +537,8 @@ actor HostHTTPServer {
                     hostHeader: hostHeader,
                     query: request.query
                 )
-                return try await handler(input)
+                let result = try await handler(input)
+                return result.upgrade == nil ? result : webSocketResponse(result, to: request, origin: origin)
             } catch HTTPBodyError.payloadTooLarge {
                 return .error("Request body too large.", status: 413)
             } catch {

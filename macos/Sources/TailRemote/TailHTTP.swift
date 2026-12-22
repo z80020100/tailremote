@@ -154,6 +154,52 @@ struct HTTPFileBody: Sendable {
     }
 }
 
+/// The byte stream that a connection carries after a 101 response.
+final class HTTPUpgradedStream: @unchecked Sendable {
+    /// Only a stuck peer reaches this limit because the session stops sending video long before it.
+    static let maxQueuedBytes = 16 * 1024 * 1024
+
+    private let connection: NWConnection
+    private var unread: Data
+    private let queuedBytes = OSAllocatedUnfairLock(initialState: 0)
+
+    fileprivate init(_ connection: NWConnection, unread: Data) {
+        self.connection = connection
+        self.unread = unread
+    }
+
+    /// Returns nil once the peer closed the stream or the connection failed. Call from one task.
+    func receive() async -> Data? {
+        if !unread.isEmpty {
+            defer { unread = Data() }
+            return unread
+        }
+        return await withCheckedContinuation { continuation in
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, _, _ in
+                continuation.resume(returning: data?.isEmpty == false ? data : nil)
+            }
+        }
+    }
+
+    /// Queues bytes in call order and does not block. Closes the stream and returns false when the queue is full.
+    func write(_ bytes: UnsafeRawBufferPointer) -> Bool {
+        let count = bytes.count
+        let accepted = queuedBytes.withLock { queued -> Bool in
+            guard queued + count <= Self.maxQueuedBytes else { return false }
+            queued += count
+            return true
+        }
+        guard accepted else {
+            connection.cancel()
+            return false
+        }
+        connection.send(content: Data(bytes), completion: .contentProcessed { [queuedBytes] _ in
+            queuedBytes.withLock { $0 -= count }
+        })
+        return true
+    }
+}
+
 actor TailHTTPServer {
     typealias Handler = @Sendable (HTTPRequest) async -> HostResponse
     private let host: String
@@ -547,7 +593,9 @@ final class TailHTTPConnection: @unchecked Sendable {
     private static func formatHeader(_ response: HostResponse, close: Bool) -> Data {
         let phrase = HTTPURLResponse.localizedString(forStatusCode: response.status)
         let length = response.file?.count ?? response.body.count
-        var out = Array("HTTP/1.1 \(response.status) \(phrase)\r\ncontent-length: \(length)\r\n".utf8)
+        var out = Array("HTTP/1.1 \(response.status) \(phrase)\r\n".utf8)
+        // RFC 9110 §8.6 forbids Content-Length in a 1xx response.
+        if response.upgrade == nil { out.append(contentsOf: "content-length: \(length)\r\n".utf8) }
         if close { out.append(contentsOf: "connection: close\r\n".utf8) }
         for (key, value) in response.headers {
             let lower = key.lowercased()
@@ -606,6 +654,10 @@ final class TailHTTPConnection: @unchecked Sendable {
             }
             if let file = response.file {
                 try? await HTTPFileIO.run { try file.handle.close() }
+            }
+            if sent, !close, let upgrade = response.upgrade {
+                await upgrade(HTTPUpgradedStream(connection, unread: buffer))
+                return
             }
             if close || !sent {
                 if sent && !bodyComplete {
