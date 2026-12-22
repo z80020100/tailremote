@@ -100,6 +100,23 @@ void tailrtc_zeroize(void *buf, size_t len)
 #endif
 }
 
+int tailrtc_sha1(const uint8_t *data, size_t len, uint8_t out[20])
+{
+    if (!data || !out) {
+        return -1;
+    }
+#if defined(TAILRTC_CRYPTO_OPENSSL)
+    unsigned int out_len = 0u;
+    return (EVP_Digest(data, len, out, &out_len, EVP_sha1(), NULL) == 1 && out_len == 20u) ? 0 : -1;
+#else
+    const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA1);
+    if (!md) {
+        return -1;
+    }
+    return mbedtls_md(md, data, len, out) == 0 ? 0 : -1;
+#endif
+}
+
 int tailrtc_hmac_sha1(const uint8_t *key, size_t key_len,
                       const uint8_t *data, size_t data_len,
                       uint8_t out[20])

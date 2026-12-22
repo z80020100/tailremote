@@ -636,6 +636,7 @@ int tailrtc_hmac_sha1(const uint8_t *key, size_t key_len,
 int tailrtc_hmac_sha256(const uint8_t *key, size_t key_len,
                         const uint8_t *data, size_t data_len,
                         uint8_t out[32]);
+int tailrtc_sha1(const uint8_t *data, size_t len, uint8_t out[20]);
 /* Core session resources (tailrtc.c) */
 void tailrtc_free_resources(tailrtc_t *rtc);
 
