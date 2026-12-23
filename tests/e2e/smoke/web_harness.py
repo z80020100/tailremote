@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import http.server
 import json
 import os
@@ -280,6 +282,9 @@ class SmokeHTTPHandler(http.server.SimpleHTTPRequestHandler):
         if path.startswith("/api/sessions/") and path.endswith("/stats"):
             self._send_json({})
             return
+        if path.startswith("/api/sessions/") and path.endswith("/socket"):
+            self._serve_stream_socket()
+            return
         if path == "/presentation-watchdog.js":
             src = Path(__file__).resolve().parents[3] / "web" / "presentation-watchdog.js"
             body = src.read_bytes()
@@ -343,6 +348,25 @@ class SmokeHTTPHandler(http.server.SimpleHTTPRequestHandler):
 
     def do_DELETE(self) -> None:
         self._send_json({"ok": True})
+
+    def _serve_stream_socket(self) -> None:
+        """Accept the stream-transport WebSocket and send one host text message."""
+        key = self.headers.get("Sec-WebSocket-Key", "")
+        accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+        self.wfile.write(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Accept: {accept}\r\n\r\n".encode()
+        )
+        message = b"\x02direction-switched"
+        self.wfile.write(bytes([0x82, len(message)]) + message)
+        self.close_connection = True
+        # The viewer ends the session when it reads the message. Answer its close frame.
+        self.connection.settimeout(5.0)
+        try:
+            self.rfile.read(2)
+            self.wfile.write(b"\x88\x00")
+        except OSError:
+            pass
 
 
 def run_swap_ctrl_cmd_check(

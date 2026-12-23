@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
-from .web_harness import open_cdp_target
+from .web_harness import close_cdp_target, open_cdp_target
 
 
 def run_display_panel_scroll_check(
@@ -756,3 +756,82 @@ def run_folder_drop_error_check(
             cdp.call("Target.closeTarget", {"targetId": target_id})
         except Exception:
             pass
+
+
+_GATHER_NO_ICE_CANDIDATE = """(() => {
+  const proto = RTCPeerConnection.prototype;
+  const localDescription = Object.getOwnPropertyDescriptor(proto, 'localDescription').get;
+  Object.defineProperty(proto, 'localDescription', {
+    get() {
+      const description = localDescription.call(this);
+      return description && { type: description.type, sdp: description.sdp.replace(/^a=candidate:.*\\r\\n/gm, '') };
+    },
+  });
+  Object.defineProperty(proto, 'iceGatheringState', { get: () => 'complete' });
+})()"""
+
+_FAIL_BEFORE_CONNECTED = """(() => {
+  const proto = RTCPeerConnection.prototype;
+  const failed = new WeakSet();
+  Object.defineProperty(proto, 'connectionState', { get() { return failed.has(this) ? 'failed' : 'new'; } });
+  proto.setRemoteDescription = function () {
+    failed.add(this);
+    queueMicrotask(() => this.onconnectionstatechange?.());
+    return Promise.resolve();
+  };
+})()"""
+
+_WEBRTC_THEN_STREAM = [(None, True, True), ("stream", False, False)]
+
+
+def run_stream_fallback_check(
+    cdp: Any,
+    base_url: str,
+    status_state: dict[str, Any],
+    offer_requests: list[dict[str, Any]],
+    wait_until: Any,
+) -> None:
+    """Verify a browser with no WebRTC path to the host moves to the stream transport and reads a host message from it."""
+    prev_status = dict(status_state)
+    status_state.clear()
+    status_state.update(_desktop_status("stream-1"), transports=["webrtc", "stream"])
+    try:
+        for script, expected in (
+            (_GATHER_NO_ICE_CANDIDATE, _WEBRTC_THEN_STREAM),
+            (_FAIL_BEFORE_CONNECTED, _WEBRTC_THEN_STREAM),
+            ("delete window.RTCPeerConnection;", [("stream", False, False)]),
+        ):
+            _expect_stream_session(cdp, base_url, offer_requests, wait_until, script, expected)
+    finally:
+        status_state.clear()
+        status_state.update(prev_status)
+
+
+def _expect_stream_session(
+    cdp: Any,
+    base_url: str,
+    offer_requests: list[dict[str, Any]],
+    wait_until: Any,
+    script: str,
+    expected: list[tuple[Any, bool, Any]],
+) -> None:
+    offers_before = len(offer_requests)
+
+    def offers() -> list[tuple[Any, bool, Any]]:
+        return [(offer.get("transport"), "sdp" in offer, offer.get("audio")) for offer in offer_requests[offers_before:]]
+
+    target_id, sid = open_cdp_target(cdp)
+    try:
+        cdp.call("Page.addScriptToEvaluateOnNewDocument", {"source": script}, session_id=sid)
+        cdp.call("Page.navigate", {"url": f"{base_url}/display/stream-1"}, session_id=sid)
+        wait_until(
+            lambda: cdp.evaluate(
+                "document.getElementById('connectionTitle')?.textContent.trim() === 'Control switched to the other desktop.'",
+                sid,
+            ),
+            lambda: f"Timed out waiting for the host message over the stream transport: offers={offers()!r}",
+        )
+        if offers() != expected:
+            raise RuntimeError(f"Stream transport fallback sent unexpected offers: {offers()!r}")
+    finally:
+        close_cdp_target(cdp, target_id, sid)

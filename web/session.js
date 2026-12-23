@@ -12,6 +12,7 @@ import {
   setTouchCursorShape,
 } from './overlay.js';
 import { createPresentationWatchdog } from './presentation-watchdog.js';
+import { createStreamConnection, streamTransportSupported } from './stream-transport.js';
 
 const AUTO_RECONNECT_DELAYS = [250, 500, 1000, 2000, 3500, 5000];
 const AUTO_RECONNECT_STEADY_DELAY_MS = 5000;
@@ -126,6 +127,7 @@ export function initSession({
   let suppressAutoReconnect = false;
   let startupRecoveryAttempts = 0;
   let hevcAutoFallback = false;
+  let streamFallback = false;
   const hevcTracker = createHevcFallbackTracker();
   let foregroundWatchdog = null;
   let pauseResumeTimer = null;
@@ -310,8 +312,13 @@ export function initSession({
       ov()?.showConnection(t('conn.connectingTo', { name: host.name }));
     }
     try {
-      if (!window.RTCPeerConnection) throw new Error(t('conn.noWebRTC'));
-      const pc = new RTCPeerConnection({ iceServers: [] });
+      const streamAvailable = streamTransportSupported() && Boolean(host.transports?.includes('stream'));
+      if (!window.RTCPeerConnection) {
+        if (!streamAvailable) throw new Error(t('conn.noWebRTC'));
+        streamFallback = true;
+      }
+      const useStream = streamFallback && streamAvailable;
+      const pc = useStream ? createStreamConnection() : new RTCPeerConnection({ iceServers: [] });
       const channel = pc.createDataChannel('input');
       channel.binaryType = 'arraybuffer';
       const mouseChannel = pc.createDataChannel('mouse', { ordered: false, maxRetransmits: 0 });
@@ -323,11 +330,22 @@ export function initSession({
           channel.send(text);
           return true;
         },
-        audio: prefs.audio,
+        audio: prefs.audio && !useStream,
         id: null,
         offerMaxSize: null,
       };
       current = session;
+      // A viewer with no UDP path to the host uses the stream transport until the page reloads.
+      const reconnectOverStream = () => {
+        streamFallback = true;
+        connect(switchDirection);
+      };
+      const gathersNoCandidate = () => streamAvailable && pc.iceGatheringState === 'complete' &&
+        !pc.localDescription?.sdp.includes('a=candidate:');
+      pc.onicegatheringstatechange = () => {
+        if (current === session && session.id && gathersNoCandidate()) reconnectOverStream();
+      };
+      let everConnected = false;
       ov()?.startSlowConnectDiag(session);
       const onDisplayConfigChanged = onDisplayChange(session);
       const directionSwitched = (reason = t('conn.directionSwitched')) => {
@@ -549,6 +567,7 @@ export function initSession({
         lastConnState = pc.connectionState || 'none';
         lastIceState = pc.iceConnectionState || lastIceState;
         if (pc.connectionState === 'connected') {
+          everConnected = true;
           clearAutoReconnect(true);
           if (!video.srcObject && stream.getVideoTracks().length > 0) video.srcObject = stream;
           ensureVideoPlaying();
@@ -571,6 +590,7 @@ export function initSession({
           presentationWatchdog.stop();
           snapshotRtcStats(pc);
           if (ov()?.hostUpdating) return;
+          if (!everConnected && streamAvailable) streamFallback = true;
           if (!scheduleAutoReconnect(t('conn.lost'))) {
             video.pause();
             video.srcObject = null;
@@ -581,41 +601,45 @@ export function initSession({
           }
         }
       };
-      const transceiver = pc.addTransceiver('video', { direction: 'recvonly' });
-      const localCodecs = RTCRtpReceiver.getCapabilities?.('video')?.codecs || [];
       const streamGeometry = {
         pixelWidth: Math.max(2, Math.floor(Math.round(display.pixelWidth) / 2) * 2),
         pixelHeight: Math.max(2, Math.floor(Math.round(display.pixelHeight) / 2) * 2),
       };
-      const effectiveCodec = hevcAutoFallback && prefs.codec === 'auto' ? 'H264' : prefs.codec;
-      const wantHdr = Boolean(prefs.hdr && display.hdr && (host.codecs || []).includes('H265') && effectiveCodec !== 'H264');
-      const preferHdr = wantHdr && hasMain10HEVC(localCodecs);
-      const autoHEVC = !preferHdr && effectiveCodec === 'auto' &&
-        await supportsEfficientHEVC(host.codecs, localCodecs, streamGeometry, prefs.fps);
-      const preferred = codecName(preferHdr ? 'H265' : (effectiveCodec === 'auto' ? (autoHEVC ? 'H265' : 'H264') : effectiveCodec));
-      if (localCodecs.length && transceiver.setCodecPreferences) {
-        transceiver.setCodecPreferences(sortVideoCodecs(localCodecs, preferred, autoHEVC, preferHdr));
-      }
-      if (prefs.audio) pc.addTransceiver('audio', { direction: 'recvonly' });
-      const offerMeta = await setViewerOffer(pc, streamGeometry, prefs.fps, effectiveCodec, preferHdr);
-      // The browser connects to the private UDP candidate in the host answer.
-      if (generation !== version) return;
       const request = {
-        sdp: pc.localDescription.sdp,
         displayID: display.id,
         fps: prefs.fps,
-        audio: prefs.audio,
+        audio: session.audio,
         showCursor: false,
         clientId: getClientId(),
       };
+      if (useStream) {
+        request.transport = 'stream';
+      } else {
+        const transceiver = pc.addTransceiver('video', { direction: 'recvonly' });
+        const localCodecs = RTCRtpReceiver.getCapabilities?.('video')?.codecs || [];
+        const effectiveCodec = hevcAutoFallback && prefs.codec === 'auto' ? 'H264' : prefs.codec;
+        const wantHdr = Boolean(prefs.hdr && display.hdr && (host.codecs || []).includes('H265') && effectiveCodec !== 'H264');
+        const preferHdr = wantHdr && hasMain10HEVC(localCodecs);
+        const autoHEVC = !preferHdr && effectiveCodec === 'auto' &&
+          await supportsEfficientHEVC(host.codecs, localCodecs, streamGeometry, prefs.fps);
+        const preferred = codecName(preferHdr ? 'H265' : (effectiveCodec === 'auto' ? (autoHEVC ? 'H265' : 'H264') : effectiveCodec));
+        if (localCodecs.length && transceiver.setCodecPreferences) {
+          transceiver.setCodecPreferences(sortVideoCodecs(localCodecs, preferred, autoHEVC, preferHdr));
+        }
+        if (prefs.audio) pc.addTransceiver('audio', { direction: 'recvonly' });
+        const offerMeta = await setViewerOffer(pc, streamGeometry, prefs.fps, effectiveCodec, preferHdr);
+        // The browser connects to the private UDP candidate in the host answer.
+        if (generation !== version) return;
+        request.sdp = pc.localDescription.sdp;
+        if (prefs.codec !== 'auto') request.codec = prefs.codec;
+        if (preferHdr) {
+          request.hdr = true;
+          if (prefs.codec === 'auto') request.preferredCodec = 'H265';
+        } else if (autoHEVC) request.preferredCodec = 'H265';
+        else if (hevcAutoFallback && prefs.codec === 'auto') request.preferredCodec = 'H264';
+        if (offerMeta?.hevcLevel) request.hevcLevel = offerMeta.hevcLevel;
+      }
       if (prefs.dataSaver) request.maxBitrateMbps = 3;
-      if (prefs.codec !== 'auto') request.codec = prefs.codec;
-      if (preferHdr) {
-        request.hdr = true;
-        if (prefs.codec === 'auto') request.preferredCodec = 'H265';
-      } else if (autoHEVC) request.preferredCodec = 'H265';
-      else if (hevcAutoFallback && prefs.codec === 'auto') request.preferredCodec = 'H264';
-      if (offerMeta?.hevcLevel) request.hevcLevel = offerMeta.hevcLevel;
       if (switchDirection) request.switchDirection = true;
       const maxSize = resolveOfferMaxSize(touchViewer, streamGeometry, Boolean(prefs.dataSaver));
       if (maxSize) {
@@ -629,9 +653,17 @@ export function initSession({
         retire(session);
         return;
       }
-      await pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
-      if (generation !== version) return;
-      $('sound').disabled = false;
+      if (useStream) {
+        pc.open(session.id);
+      } else {
+        if (gathersNoCandidate()) {
+          reconnectOverStream();
+          return;
+        }
+        await pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
+        if (generation !== version) return;
+        $('sound').disabled = false;
+      }
       ensureVideoPlaying();
     } catch (error) {
       if (generation !== version) return;
