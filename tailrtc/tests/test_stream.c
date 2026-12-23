@@ -461,6 +461,47 @@ static void test_drain_end_requests_keyframe(void)
     tailrtc_destroy(rtc);
 }
 
+static void test_audio(void)
+{
+    static const uint8_t opus[] = {0xFCu, 1u, 2u};
+    static const uint8_t wire[] = {0x82u, 4u, 0x04u, 0xFCu, 1u, 2u};
+    static const uint8_t large[TAILRTC_AUDIO_MAX_PAYLOAD + 1u] = {0};
+    stream_state_t state;
+    tailrtc_t *rtc = start_session(&state);
+    uint64_t now = tailrtc_now_ms() + 10u;
+
+    CHECK(tailrtc_send_audio_packet(rtc, opus, sizeof(opus), 960u) == 0);
+    CHECK(state.last_len == sizeof(wire) && memcmp(state.last, wire, sizeof(wire)) == 0);
+    CHECK(tailrtc_send_audio_packet(rtc, large, TAILRTC_AUDIO_MAX_PAYLOAD, 1920u) == 0);
+    CHECK(state.last_len == 4u + 1u + TAILRTC_AUDIO_MAX_PAYLOAD);
+    CHECK(tailrtc_send_audio_packet(rtc, large, sizeof(large), 2880u) < 0);
+    CHECK(state.writes == 2);
+
+    /* The sound stops with the dropped frames and returns with the last ack even when no frame follows. */
+    tailrtc_video_frame_t frame = avcc_frame(1);
+    CHECK(tailrtc_stream_send_video(rtc, &frame, now) == 1);
+    uint32_t late_stamp = last_video_stamp(&state);
+    CHECK(tailrtc_send_audio_packet(rtc, opus, sizeof(opus), 2880u) == 0);
+    CHECK(tailrtc_stream_send_video(rtc, &frame, now + 900u) < 0);
+    CHECK(tailrtc_send_audio_packet(rtc, opus, sizeof(opus), 3840u) < 0);
+    CHECK(state.writes == 4);
+    CHECK(feed_ack(rtc, late_stamp, now + 1000u) == 0);
+    CHECK(tailrtc_send_audio_packet(rtc, opus, sizeof(opus), 4800u) == 0);
+
+    state.fail_writes = 1;
+    CHECK(tailrtc_send_audio_packet(rtc, opus, sizeof(opus), 5760u) < 0);
+    state.fail_writes = 0;
+    CHECK(tailrtc_send_audio_packet(rtc, opus, sizeof(opus), 6720u) < 0);
+    CHECK(state.writes == 5);
+
+    tailrtc_stats_t stats;
+    tailrtc_get_stats(rtc, &stats);
+    CHECK(stats.audio_packets_sent == 4u);
+    CHECK(stats.audio_bytes_sent == 3u * sizeof(opus) + TAILRTC_AUDIO_MAX_PAYLOAD);
+    CHECK(stats.frames_sent == 1u);
+    tailrtc_destroy(rtc);
+}
+
 static void test_empty_message(void)
 {
     stream_state_t state;
@@ -483,6 +524,7 @@ int main(void)
     test_slower_path();
     test_late_ack_after_idle();
     test_drain_end_requests_keyframe();
+    test_audio();
     test_empty_message();
     printf("test_stream passed\n");
     return 0;

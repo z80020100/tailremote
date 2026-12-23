@@ -10,6 +10,9 @@ int tailrtc_send_audio_packet(tailrtc_t *rtc,
     if (!rtc || !opus_data || len == 0 || len > TAILRTC_AUDIO_MAX_PAYLOAD) {
         return -1;
     }
+    if (atomic_load_explicit(&rtc->stream, memory_order_acquire)) {
+        return tailrtc_stream_send_audio(rtc, opus_data, len);
+    }
     if (!atomic_load_explicit(&rtc->connected, memory_order_acquire) ||
         !atomic_load_explicit(&rtc->audio_enabled, memory_order_acquire)) {
         return 0;

@@ -152,7 +152,8 @@ int tailrtc_send_datachannel_binary(tailrtc_t *rtc, const uint8_t *data, size_t 
 /*
  * Enqueues an encoded Opus audio packet into the priority audio ring (zero malloc,
  * bypasses video pacer) for immediate SRTP transmission on the I/O thread. Thread-safe.
- * Returns 0 on success, negative on error.
+ * In stream mode the packet goes to the stream at once and the timestamp is not used.
+ * Returns 0 on success, negative on error or while stream mode drops frames.
  */
 int tailrtc_send_audio_packet(tailrtc_t *rtc,
                               const uint8_t *opus_data,
@@ -177,9 +178,10 @@ typedef struct tailrtc_stream_io_s {
 
 /*
  * Starts stream mode in place of tailrtc_handle_offer() for a viewer that cannot
- * use ICE/UDP. Video frames and DataChannel messages travel as WebSocket binary
- * frames over a reliable byte stream that the host owns (an upgraded HTTP connection).
+ * use ICE/UDP. Video frames, audio packets and DataChannel messages travel as WebSocket
+ * binary frames over a reliable byte stream that the host owns (an upgraded HTTP connection).
  * The session reports H.264 as its negotiated codec and the host must send H.264.
+ * It reports no audio codec and the host sends audio only to a viewer that asked for it.
  * Viewer acks drive frame dropping and on_target_bitrate. tailrtc_send_video_frame_ex()
  * then returns 1 for a sent frame, 0 when it needs a keyframe first, and negative
  * while it drops frames for a congested viewer or after the stream closed.

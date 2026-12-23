@@ -6,6 +6,7 @@
 #define STREAM_MSG_VIDEO 0x01u
 #define STREAM_MSG_TEXT 0x02u
 #define STREAM_MSG_BINARY 0x03u
+#define STREAM_MSG_AUDIO 0x04u
 #define STREAM_MSG_KEYFRAME_REQUEST 0x05u
 #define STREAM_MSG_ACK 0x06u
 
@@ -361,6 +362,26 @@ int tailrtc_stream_send_message(tailrtc_t *rtc, const uint8_t *data, size_t len,
     int rc = stream->closed ? -2 : send_frame_locked(stream, WS_OP_BINARY, &type, 1u, data, len);
     tailrtc_mutex_unlock(&stream->lock);
     return rc;
+}
+
+int tailrtc_stream_send_audio(tailrtc_t *rtc, const uint8_t *opus_data, size_t len)
+{
+    static const uint8_t type = STREAM_MSG_AUDIO;
+    tailrtc_stream_t *stream = atomic_load_explicit(&rtc->stream, memory_order_acquire);
+    tailrtc_mutex_lock(&stream->lock);
+    /* Sound that waits behind the queued video would play too late. */
+    int behind = stream->dropping && stream->unacked_count > 0u;
+    int rc = stream->closed || behind ? -1 : send_frame_locked(stream, WS_OP_BINARY, &type, 1u, opus_data, len);
+    tailrtc_mutex_unlock(&stream->lock);
+    if (rc != 0) {
+        return rc;
+    }
+
+    tailrtc_mutex_lock(&rtc->stats_lock);
+    rtc->audio_packets_sent++;
+    rtc->audio_bytes_sent += len;
+    tailrtc_mutex_unlock(&rtc->stats_lock);
+    return 0;
 }
 
 int tailrtc_stream_ping(tailrtc_t *rtc)

@@ -671,6 +671,7 @@ int tailrtc_drain_tx_slab(tailrtc_t *rtc);
 void tailrtc_stream_free(tailrtc_stream_t *stream);
 int tailrtc_stream_send_video(tailrtc_t *rtc, const tailrtc_video_frame_t *frame, uint64_t now_ms);
 int tailrtc_stream_send_message(tailrtc_t *rtc, const uint8_t *data, size_t len, bool is_binary);
+int tailrtc_stream_send_audio(tailrtc_t *rtc, const uint8_t *opus_data, size_t len);
 int tailrtc_stream_receive_at(tailrtc_t *rtc, const uint8_t *data, size_t len, uint64_t now_ms);
 
 /* ---- Utility ---- */
