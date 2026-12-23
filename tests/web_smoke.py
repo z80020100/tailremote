@@ -694,7 +694,7 @@ def main() -> int:
             run_direct_touch_pan_and_drag_check(cdp, f"http://127.0.0.1:{port}", status_state, wait_until)
             run_folder_drop_error_check(cdp, f"http://127.0.0.1:{port}", status_state, wait_until)
             run_stream_fallback_check(cdp, f"http://127.0.0.1:{port}", status_state, offer_requests, wait_until)
-            run_unmute_gesture_check(cdp, f"http://127.0.0.1:{port}", status_state, wait_until)
+            run_unmute_gesture_check(cdp, f"http://127.0.0.1:{port}", status_state, offer_requests, wait_until)
             run_desktop_and_orientation_checks(cdp, f"http://127.0.0.1:{port}", status_state, mode_requests, wait_until)
 
             cdp.evaluate("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))", session_id)

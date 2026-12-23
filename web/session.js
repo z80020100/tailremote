@@ -318,7 +318,7 @@ export function initSession({
         streamFallback = true;
       }
       const useStream = streamFallback && streamAvailable;
-      const pc = useStream ? createStreamConnection() : new RTCPeerConnection({ iceServers: [] });
+      const pc = useStream ? createStreamConnection(video) : new RTCPeerConnection({ iceServers: [] });
       const channel = pc.createDataChannel('input');
       channel.binaryType = 'arraybuffer';
       const mouseChannel = pc.createDataChannel('mouse', { ordered: false, maxRetransmits: 0 });
@@ -330,7 +330,7 @@ export function initSession({
           channel.send(text);
           return true;
         },
-        audio: prefs.audio && !useStream,
+        audio: prefs.audio,
         id: null,
         offerMaxSize: null,
       };
@@ -656,8 +656,8 @@ export function initSession({
         }
         await pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
         if (generation !== version) return;
-        $('sound').disabled = false;
       }
+      $('sound').disabled = false;
       ensureVideoPlaying();
     } catch (error) {
       if (generation !== version) return;

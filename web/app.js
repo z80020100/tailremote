@@ -199,6 +199,11 @@ function startViewer() {
     try {
       if (!activeSession.audio) {
         sound.disabled = true;
+        if (!activeSession.pc.addTransceiver) {
+          // The stream transport can ask for sound only in a new offer.
+          session.connect();
+          return;
+        }
         activeSession.pc.addTransceiver('audio', { direction: 'recvonly' });
         await setAudioOffer(activeSession.pc);
         const answer = await api('/api/sessions/' + encodeURIComponent(activeSession.id) + '/audio', 'POST', {

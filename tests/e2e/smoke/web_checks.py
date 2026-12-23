@@ -781,7 +781,7 @@ _FAIL_BEFORE_CONNECTED = """(() => {
   };
 })()"""
 
-_WEBRTC_THEN_STREAM = [(None, True, True), ("stream", False, False)]
+_WEBRTC_THEN_STREAM = [(None, True, True), ("stream", False, True)]
 
 
 def run_stream_fallback_check(
@@ -799,7 +799,7 @@ def run_stream_fallback_check(
         for script, expected in (
             (_GATHER_NO_ICE_CANDIDATE, _WEBRTC_THEN_STREAM),
             (_FAIL_BEFORE_CONNECTED, _WEBRTC_THEN_STREAM),
-            ("delete window.RTCPeerConnection;", [("stream", False, False)]),
+            ("delete window.RTCPeerConnection;", [("stream", False, True)]),
         ):
             _expect_stream_session(cdp, base_url, offer_requests, wait_until, script, expected)
     finally:
@@ -859,6 +859,7 @@ def run_unmute_gesture_check(
     cdp: Any,
     base_url: str,
     status_state: dict[str, Any],
+    offer_requests: list[dict[str, Any]],
     wait_until: Any,
 ) -> None:
     """Verify a key that is no user gesture leaves the picture running and the next gesture turns the sound on for good."""
@@ -866,7 +867,12 @@ def run_unmute_gesture_check(
     status_state.clear()
     status_state.update(_desktop_status("gesture-1"), transports=["stream"])
     try:
-        _expect_lasting_sound(cdp, base_url, wait_until)
+        for saved_prefs, gesture, expected_offers in (
+            ('{"audio": true}', "letter key", [True]),
+            # A session that started without sound gets it only in a new offer.
+            ('{"audio": false}', "sound button", [False, True]),
+        ):
+            _expect_lasting_sound(cdp, base_url, offer_requests, wait_until, saved_prefs, gesture, expected_offers)
     finally:
         status_state.clear()
         status_state.update(prev_status)
@@ -875,10 +881,19 @@ def run_unmute_gesture_check(
 def _expect_lasting_sound(
     cdp: Any,
     base_url: str,
+    offer_requests: list[dict[str, Any]],
     wait_until: Any,
+    saved_prefs: str,
+    gesture: str,
+    expected_offers: list[Any],
 ) -> None:
     silent = {"playing": True, "muted": True, "pauses": 0}
     audible = {"playing": True, "muted": False}
+    offers_before = len(offer_requests)
+
+    def offers() -> list[Any]:
+        return [offer.get("audio") for offer in offer_requests[offers_before:]]
+
     target_id, sid = open_cdp_target(cdp)
 
     def hold(name: str, code: str, key_code: int) -> None:
@@ -900,7 +915,7 @@ def _expect_lasting_sound(
         )
 
     try:
-        for script in (_STREAM_A_CANVAS, """localStorage.setItem('tailremote.display.gesture-1', '{"audio": true}')"""):
+        for script in (_STREAM_A_CANVAS, f"localStorage.setItem('tailremote.display.gesture-1', '{saved_prefs}')"):
             cdp.call("Page.addScriptToEvaluateOnNewDocument", {"source": script}, session_id=sid)
         cdp.call("Page.navigate", {"url": f"{base_url}/display/gesture-1"}, session_id=sid)
         wait_until(
@@ -912,7 +927,7 @@ def _expect_lasting_sound(
               const video = document.getElementById('screen');
               window.__pauses = 0;
               video.addEventListener('pause', () => window.__pauses++);
-              // Interrupts the next play() call. That call starts the new stream after the reconnect below.
+              // Interrupts the next play() call. That call starts the stream of a second offer or resumes the picture after the pause below.
               video.addEventListener('play', () => video.pause(), { once: true });
             })()""",
             sid,
@@ -922,20 +937,20 @@ def _expect_lasting_sound(
         cdp.evaluate("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))", sid)
         if playback() != silent:
             raise RuntimeError(f"A key that is no user gesture interrupted the picture: {playback()!r}")
-        hold("a", "KeyA", 65)
+        if gesture == "letter key":
+            hold("a", "KeyA", 65)
+        else:
+            cdp.evaluate("document.getElementById('sound').click()", sid, user_gesture=True)
         wait_until(
-            lambda: playback() == {**audible, "pauses": 0},
-            lambda: f"The letter key did not turn the sound on: {playback()!r}",
-        )
-        cdp.evaluate("document.getElementById('reconnect').click()", sid)
-        wait_until(
-            lambda: playback() == {**audible, "pauses": 1},
-            lambda: f"The sound did not return after an interrupted reconnect: {playback()!r}",
+            lambda: playback() == {**audible, "pauses": len(expected_offers) - 1},
+            lambda: f"The {gesture} did not turn the sound on: {playback()!r}, offers={offers()!r}",
         )
         cdp.evaluate("document.getElementById('screen').pause()", sid)
         wait_until(
             lambda: playback() == {**audible, "pauses": 2},
-            lambda: f"The sound did not return after a pause: {playback()!r}",
+            lambda: f"The sound that the {gesture} turned on did not return after a pause: {playback()!r}",
         )
+        if offers() != expected_offers:
+            raise RuntimeError(f"The {gesture} led to unexpected offers: {offers()!r}")
     finally:
         close_cdp_target(cdp, target_id, sid)

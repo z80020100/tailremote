@@ -36,7 +36,7 @@ class FakeDecoder {
   chunks = [];
   constructor(init) {
     this.init = init;
-    FakeDecoder.all.push(this);
+    new.target.all.push(this);
   }
   configure(config) {
     this.configs.push(config);
@@ -65,12 +65,72 @@ class FakeTrack {
   }
 }
 
-globalThis.WebSocket = FakeSocket;
-globalThis.VideoDecoder = FakeDecoder;
-globalThis.MediaStreamTrackGenerator = FakeTrack;
-globalThis.EncodedVideoChunk = class {
+class FakeAudioDecoder extends FakeDecoder {
+  static all = [];
+  decode(chunk) {
+    super.decode(chunk);
+    this.init.output({
+      duration: 20000,
+      numberOfFrames: 960,
+      numberOfChannels: 2,
+      sampleRate: 48000,
+      copyTo: (samples, { planeIndex }) => samples.fill(chunk.data[planeIndex]),
+      close() {},
+    });
+  }
+}
+
+class FakeAudioContext {
+  static last = null;
+  currentTime = 0;
+  state = 'running';
+  destination = {};
+  resumed = 0;
+  started = [];
+  constructor(options) {
+    this.options = options;
+    FakeAudioContext.last = this;
+  }
+  async resume() {
+    this.resumed++;
+  }
+  close() {
+    this.state = 'closed';
+  }
+}
+
+class FakeChunk {
   constructor(init) {
     Object.assign(this, init);
+  }
+}
+
+globalThis.WebSocket = FakeSocket;
+globalThis.VideoDecoder = FakeDecoder;
+globalThis.AudioDecoder = FakeAudioDecoder;
+globalThis.MediaStreamTrackGenerator = FakeTrack;
+globalThis.EncodedVideoChunk = FakeChunk;
+globalThis.EncodedAudioChunk = FakeChunk;
+globalThis.AudioContext = FakeAudioContext;
+globalThis.AudioBuffer = class {
+  constructor({ length, numberOfChannels }) {
+    this.channels = Array.from({ length: numberOfChannels }, () => new Float32Array(length));
+  }
+  getChannelData(channel) {
+    return this.channels[channel];
+  }
+};
+globalThis.AudioBufferSourceNode = class {
+  constructor(context, { buffer }) {
+    this.context = context;
+    this.buffer = buffer;
+  }
+  connect(target) {
+    this.target = target;
+  }
+  start(at) {
+    assert.equal(this.target, this.context.destination);
+    this.context.started.push({ at: Math.round(at * 1000), levels: this.buffer.channels.map((samples) => samples.at(-1)) });
   }
 };
 
@@ -83,11 +143,16 @@ const KEYFRAME = [...SPS, 0, 0, 0, 1, 0x68, 0xee, 0, 0, 0, 1, 0x65, 0x88];
 const DELTA = [0, 0, 0, 1, 0x41, 0x9a];
 const videoMessage = (flags, hostStampMs, unit) =>
   Uint8Array.of(0x01, flags, hostStampMs >>> 24, hostStampMs >>> 16, hostStampMs >>> 8, hostStampMs, ...unit).buffer;
+const audioMessage = (...opus) => Uint8Array.of(0x04, ...opus).buffer;
 const textMessage = (text) => Uint8Array.of(0x02, ...new TextEncoder().encode(text)).buffer;
 
-function openConnection() {
+const fakeVideo = (muted) => Object.assign(new EventTarget(), { muted });
+
+function openConnection(video = fakeVideo(false)) {
   FakeDecoder.all.length = 0;
-  const connection = createStreamConnection();
+  FakeAudioDecoder.all.length = 0;
+  FakeAudioContext.last = null;
+  const connection = createStreamConnection(video);
   const events = [];
   connection.ontrack = ({ track }) => events.push('track:' + track.kind);
   connection.onconnectionstatechange = () => events.push(connection.connectionState + '/' + connection.iceConnectionState);
@@ -218,8 +283,111 @@ test('the input channel reports a drained socket to the input sender', (t) => {
   assert.equal(drained, 1);
 });
 
-test('a socket that closes fails the connection and close releases the decoder and the track', () => {
+// Delivers one packet of sound at each given time and returns the time at which each packet starts.
+function playSound(socket, arrivalsMs) {
+  const context = FakeAudioContext.last;
+  context.started.length = 0;
+  for (const ms of arrivalsMs) {
+    context.currentTime = ms / 1000;
+    socket.onmessage({ data: audioMessage(3, 5) });
+  }
+  return context.started.map(({ at }) => at);
+}
+
+const every20ms = (count, startMs) => Array.from({ length: count }, (_, i) => startMs + i * 20);
+
+test('sound starts once the output device runs and each packet follows the one before', () => {
+  const { socket } = openConnection();
+  assert.deepEqual(FakeAudioContext.last.options, { sampleRate: 48000 });
+  assert.deepEqual(playSound(socket, [0, 13, 13, 99]), []);
+
+  assert.deepEqual(playSound(socket, [1000, 1025, 1040, 1055]), [1060, 1080, 1100, 1120]);
+  assert.deepEqual(FakeAudioContext.last.started[0].levels, [3, 5]);
+  const [decoder] = FakeAudioDecoder.all;
+  assert.deepEqual(decoder.configs, [{ codec: 'opus', sampleRate: 48000, numberOfChannels: 2 }]);
+  assert.deepEqual(decoder.chunks.map((chunk) => [chunk.type, Array.from(chunk.data)]), Array(4).fill(['key', [3, 5]]));
+
+  // The queue ran out during a gap.
+  assert.deepEqual(playSound(socket, [2000, 2020]), [2060, 2080]);
+});
+
+test('a burst of late sound queues at most 200 ms', () => {
+  const { socket } = openConnection();
+  const started = playSound(socket, Array(50).fill(1000));
+  assert.deepEqual(started.slice(0, 7), [1060, 1080, 1100, 1120, 1140, 1160, 1180]);
+  assert.ok(started.at(-1) <= 1200, `the last packet starts at ${started.at(-1)} ms`);
+  assert.deepEqual(playSound(socket, [1050]), [started.at(-1) + 20]);
+});
+
+test('sound gives up the part of its queue that no packet needed for a while', () => {
+  const { socket } = openConnection();
+  const queueMs = (packets, startMs) => {
+    const arrivals = every20ms(packets, startMs);
+    const started = playSound(socket, arrivals);
+    return started.at(-1) - arrivals.at(-1);
+  };
+  playSound(socket, Array(6).fill(1000));
+  assert.equal(queueMs(400, 1020), 160);
+  assert.ok(queueMs(600, 1020 + 400 * 20) <= 80);
+
+  // A path that delivers six packets at a time keeps the queue.
+  const batches = every20ms(1800, 30000).map((ms) => Math.floor(ms / 120) * 120);
+  assert.equal(playSound(socket, batches).length, batches.length);
+});
+
+test('the output device starts before the first sound and only for a video that is not muted', () => {
+  const video = fakeVideo(true);
+  const { socket } = openConnection(video);
+  const setMuted = (muted) => {
+    video.muted = muted;
+    video.dispatchEvent(new Event('volumechange'));
+  };
+  setMuted(true);
+  socket.onmessage({ data: audioMessage(1, 1) });
+  video.muted = false;
+  socket.onmessage({ data: audioMessage(1, 1) });
+  assert.equal(FakeAudioContext.last, null);
+
+  setMuted(false);
+  assert.notEqual(FakeAudioContext.last, null);
+  assert.deepEqual(playSound(socket, [1000]), [1060]);
+  setMuted(true);
+  assert.deepEqual(playSound(socket, [1020]), []);
+
+  openConnection();
+  assert.notEqual(FakeAudioContext.last, null);
+
+  const silent = openConnection(video);
+  silent.connection.close();
+  setMuted(false);
+  assert.equal(FakeAudioContext.last, null);
+});
+
+test('a suspended output resumes with the sound button and not with each packet', () => {
+  const video = fakeVideo(false);
+  const { socket } = openConnection(video);
+  const context = FakeAudioContext.last;
+  assert.equal(context.resumed, 1);
+  playSound(socket, [1000, 1020]);
+  assert.equal(context.resumed, 1);
+  video.dispatchEvent(new Event('volumechange'));
+  assert.equal(context.resumed, 2);
+  assert.equal(FakeAudioContext.last, context);
+});
+
+test('sound survives a packet that the decoder rejects', () => {
+  const { socket } = openConnection();
+  playSound(socket, [1000]);
+  const [failed] = FakeAudioDecoder.all;
+  failed.state = 'closed';
+  failed.init.error(new Error('decode failed'));
+  assert.deepEqual(playSound(socket, [1020]), [1080]);
+  assert.equal(FakeAudioDecoder.all.length, 2);
+});
+
+test('a socket that closes fails the connection and close releases the decoders, the track, and the sound output', () => {
   const { connection, channel, socket, events, track } = openConnection();
+  playSound(socket, [1000]);
   events.length = 0;
   socket.onclose();
   assert.deepEqual(events, ['channel-close', 'failed/failed']);
@@ -230,6 +398,8 @@ test('a socket that closes fails the connection and close releases the decoder a
   assert.equal(socket.closed, true);
   assert.equal(FakeDecoder.all[0].state, 'closed');
   assert.equal(track.stopped, true);
+  assert.equal(FakeAudioDecoder.all[0].state, 'closed');
+  assert.equal(FakeAudioContext.last.state, 'closed');
 });
 
 test('a closed connection ignores the socket', () => {
