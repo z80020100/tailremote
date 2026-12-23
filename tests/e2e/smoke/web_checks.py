@@ -912,6 +912,8 @@ def _expect_lasting_sound(
               const video = document.getElementById('screen');
               window.__pauses = 0;
               video.addEventListener('pause', () => window.__pauses++);
+              // Interrupts the next play() call. That call starts the new stream after the reconnect below.
+              video.addEventListener('play', () => video.pause(), { once: true });
             })()""",
             sid,
         )
@@ -925,9 +927,14 @@ def _expect_lasting_sound(
             lambda: playback() == {**audible, "pauses": 0},
             lambda: f"The letter key did not turn the sound on: {playback()!r}",
         )
-        cdp.evaluate("document.getElementById('screen').pause()", sid)
+        cdp.evaluate("document.getElementById('reconnect').click()", sid)
         wait_until(
             lambda: playback() == {**audible, "pauses": 1},
+            lambda: f"The sound did not return after an interrupted reconnect: {playback()!r}",
+        )
+        cdp.evaluate("document.getElementById('screen').pause()", sid)
+        wait_until(
+            lambda: playback() == {**audible, "pauses": 2},
             lambda: f"The sound did not return after a pause: {playback()!r}",
         )
     finally:

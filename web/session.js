@@ -499,8 +499,9 @@ export function initSession({
         if (current !== session || video.srcObject !== stream) return;
         video.muted = autoplayBlocked || !getPrefs()?.audio;
         refreshSound();
-        video.play().catch(() => {
-          if (current === session && !video.muted) {
+        video.play().catch((error) => {
+          // A pause or a new source also rejects play(). Only blocked autoplay needs the mute.
+          if (current === session && !video.muted && error.name === 'NotAllowedError') {
             autoplayBlocked = true;
             video.muted = true;
             refreshSound();
