@@ -888,8 +888,8 @@ def _expect_lasting_sound(
     gesture: str,
     expected_offers: list[Any],
 ) -> None:
-    silent = {"playing": True, "muted": True, "pauses": 0}
-    audible = {"playing": True, "muted": False}
+    silent = {"playing": True, "muted": True, "tooltip": "Unmute remote sound", "pauses": 0}
+    audible = {"playing": True, "muted": False, "tooltip": "Mute remote sound"}
     offers_before = len(offer_requests)
 
     def offers() -> list[Any]:
@@ -909,6 +909,7 @@ def _expect_lasting_sound(
               return {
                 playing: video?.paused === false && video.currentTime > 0,
                 muted: video?.muted,
+                tooltip: document.getElementById('sound')?.title,
                 pauses: window.__pauses ?? 0,
               };
             })()""",

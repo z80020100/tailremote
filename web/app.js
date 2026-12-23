@@ -194,7 +194,6 @@ function startViewer() {
       return;
     }
     const sound = $('sound');
-    sound.title = t('toolbar.sound');
     const playing = video.play().then(() => null, (error) => error);
     try {
       if (!activeSession.audio) {
