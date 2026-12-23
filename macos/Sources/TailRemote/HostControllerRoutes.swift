@@ -69,6 +69,7 @@ extension HostController {
             "connections": media.sessionCount, "sessions": sessions,
             "displays": displays.list(),
             "codecs": media.supportedCodecs, "localSettings": req.local,
+            "transports": ["webrtc", "stream"],
             "update": AppUpdater.shared.remoteStatusPayload(),
             "direct": directStatusPayload(includeToken: req.local),
             "lan": localLANs.map(\.dictionary)

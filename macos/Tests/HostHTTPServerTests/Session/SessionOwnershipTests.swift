@@ -239,6 +239,13 @@ final class SessionOwnershipTests: XCTestCase {
             ))
         }
 
+        let status = await host.handle(HostRequest(
+            method: "GET", path: "/api/status", body: Data(),
+            local: false, direct: true, directToken: token,
+            clientIP: peerA, hostHeader: "192.168.1.10:7444"
+        ))
+        XCTAssertEqual(try parseJSON(status.body)["transports"] as? [String], ["webrtc", "stream"])
+
         let noTransport = try await offer([:])
         XCTAssertEqual(noTransport.status, 400)
         let unknownTransport = try await offer(["transport": "carrier-pigeon"])
