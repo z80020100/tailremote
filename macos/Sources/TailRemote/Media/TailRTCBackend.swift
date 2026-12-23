@@ -558,7 +558,7 @@ final class TailRTCSession {
         guard !closed else { throw MediaError("Session closed.") }
 
         negotiatedHostIPs = options.hostIPs
-        if stats.audio_enabled != 0 {
+        if stats.audio_enabled != 0 || (options.sdp == nil && options.audio) {
             enableAudioPipeline()
         }
 

@@ -165,10 +165,10 @@ final class StreamSocketTests: XCTestCase {
     }
 
     @MainActor
-    private func startStreamSession() async throws -> TailRTCSession {
+    private func startStreamSession(audio: Bool = false) async throws -> TailRTCSession {
         let session = try TailRTCSession(useSystemAudioCapture: false)
         _ = try await session.negotiateOffer(
-            MediaTransportOfferOptions(sdp: nil, fps: 30, hostIPs: ["127.0.0.1"]), onNegotiated: nil
+            MediaTransportOfferOptions(sdp: nil, fps: 30, audio: audio, hostIPs: ["127.0.0.1"]), onNegotiated: nil
         )
         XCTAssertTrue(session.awaitsStream)
         try await start { @MainActor stream in await session.serveStream(stream) }
@@ -210,6 +210,35 @@ final class StreamSocketTests: XCTestCase {
 
         client.close()
         await fulfillment(of: [disconnected], timeout: 5)
+    }
+
+    /// Plays 100 ms of sound on the host and returns the first message that the viewer gets.
+    @MainActor
+    private func firstMessageAfterSound(audio: Bool) async throws -> Data {
+        let session = try await startStreamSession(audio: audio)
+        defer { session.close() }
+        let connected = XCTestExpectation(description: "connected")
+        session.onConnected = { connected.fulfill() }
+        let client = try await offMain { try self.connect() }
+        await fulfillment(of: [connected], timeout: 5)
+
+        let pcm = [Int16](repeating: 1000, count: 5 * AudioToolboxOpusEncoder.frameCountPerPacket * 2)
+        pcm.withUnsafeBufferPointer { session.pushAudioPCM($0, hostTime: 0) }
+        XCTAssertTrue(session.sendDataChannelText("after"))
+        return try await offMain { try client.message() }
+    }
+
+    @MainActor
+    func testStreamSessionSendsSoundToAViewerThatAskedForIt() async throws {
+        let first = try await firstMessageAfterSound(audio: true)
+        XCTAssertEqual(first.first, 0x04)
+        XCTAssertGreaterThan(first.count, 1)
+    }
+
+    @MainActor
+    func testStreamSessionSendsNoSoundToAViewerThatDidNotAskForIt() async throws {
+        let first = try await firstMessageAfterSound(audio: false)
+        XCTAssertEqual(first, Data([0x02]) + Data("after".utf8))
     }
 
     @MainActor
