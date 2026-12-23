@@ -516,16 +516,9 @@ export function initSession({
       };
       session.tryAutoUnmute = () => {
         if (!autoplayBlocked || current !== session || !getPrefs()?.audio || !video.muted || !video.srcObject) return;
-        autoplayBlocked = false;
-        video.muted = false;
-        refreshSound();
-        video.play().catch(() => {
-          if (current === session) {
-            autoplayBlocked = true;
-            video.muted = true;
-            refreshSound();
-          }
-        });
+        // Chrome pauses a video that is unmuted before the first user gesture. A key such as Shift is not a gesture.
+        if (navigator.userActivation?.hasBeenActive === false) return;
+        session.applyAudio();
       };
       const jb = createJitterBufferController(pc, () => current === session);
       session.stopJb = jb.stop;

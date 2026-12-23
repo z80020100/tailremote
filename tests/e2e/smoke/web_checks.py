@@ -835,3 +835,100 @@ def _expect_stream_session(
             raise RuntimeError(f"Stream transport fallback sent unexpected offers: {offers()!r}")
     finally:
         close_cdp_target(cdp, target_id, sid)
+
+
+# A canvas track stands in for the decoded stream. The viewer then plays a live picture without a host.
+_STREAM_A_CANVAS = """(() => {
+  delete window.RTCPeerConnection;
+  window.WebSocket = class {
+    constructor() { setTimeout(() => this.onopen()); }
+    send() {}
+    close() {}
+  };
+  window.MediaStreamTrackGenerator = function () {
+    const canvas = document.createElement('canvas');
+    const context = canvas.getContext('2d');
+    setInterval(() => context.fillRect(0, 0, 1, 1), 33);
+    const [track] = canvas.captureStream().getVideoTracks();
+    return Object.assign(track, { writable: new WritableStream() });
+  };
+})()"""
+
+
+def run_unmute_gesture_check(
+    cdp: Any,
+    base_url: str,
+    status_state: dict[str, Any],
+    wait_until: Any,
+) -> None:
+    """Verify a key that is no user gesture leaves the picture running and the next gesture turns the sound on for good."""
+    prev_status = dict(status_state)
+    status_state.clear()
+    status_state.update(_desktop_status("gesture-1"), transports=["stream"])
+    try:
+        _expect_lasting_sound(cdp, base_url, wait_until)
+    finally:
+        status_state.clear()
+        status_state.update(prev_status)
+
+
+def _expect_lasting_sound(
+    cdp: Any,
+    base_url: str,
+    wait_until: Any,
+) -> None:
+    silent = {"playing": True, "muted": True, "pauses": 0}
+    audible = {"playing": True, "muted": False}
+    target_id, sid = open_cdp_target(cdp)
+
+    def hold(name: str, code: str, key_code: int) -> None:
+        key = {"key": name, "code": code, "windowsVirtualKeyCode": key_code}
+        for event in ({"type": "keyDown"}, {"type": "keyDown", "autoRepeat": True}, {"type": "keyUp"}):
+            cdp.call("Input.dispatchKeyEvent", {**event, **key}, session_id=sid)
+
+    def playback() -> dict[str, Any]:
+        return cdp.evaluate(
+            """(() => {
+              const video = document.getElementById('screen');
+              return {
+                playing: video?.paused === false && video.currentTime > 0,
+                muted: video?.muted,
+                pauses: window.__pauses ?? 0,
+              };
+            })()""",
+            sid,
+        )
+
+    try:
+        for script in (_STREAM_A_CANVAS, """localStorage.setItem('tailremote.display.gesture-1', '{"audio": true}')"""):
+            cdp.call("Page.addScriptToEvaluateOnNewDocument", {"source": script}, session_id=sid)
+        cdp.call("Page.navigate", {"url": f"{base_url}/display/gesture-1"}, session_id=sid)
+        wait_until(
+            lambda: playback() == silent,
+            lambda: f"Timed out waiting for the silent picture: {playback()!r}",
+        )
+        cdp.evaluate(
+            """(() => {
+              const video = document.getElementById('screen');
+              window.__pauses = 0;
+              video.addEventListener('pause', () => window.__pauses++);
+            })()""",
+            sid,
+        )
+        hold("Escape", "Escape", 27)
+        hold("Shift", "ShiftLeft", 16)
+        cdp.evaluate("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))", sid)
+        if playback() != silent:
+            raise RuntimeError(f"A key that is no user gesture interrupted the picture: {playback()!r}")
+        hold("a", "KeyA", 65)
+        wait_until(
+            lambda: playback() == {**audible, "pauses": 0},
+            lambda: f"The letter key did not turn the sound on: {playback()!r}",
+        )
+        cdp.evaluate("document.getElementById('screen').pause()", sid)
+        wait_until(
+            lambda: playback() == {**audible, "pauses": 1},
+            lambda: f"The sound did not return after a pause: {playback()!r}",
+        )
+    finally:
+        close_cdp_target(cdp, target_id, sid)
