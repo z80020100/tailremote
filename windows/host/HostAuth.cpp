@@ -108,6 +108,10 @@ void clearAuthFailuresLocked(AuthFailures& authFailures, const std::string& peer
 bool originMatches(const std::string& actual, const std::string& expected) {
     return !actual.empty() && toLowerCopy(actual) == toLowerCopy(expected);
 }
+// A browser lets a page of any origin open a WebSocket.
+bool needsSameOrigin(const Req& r) {
+    return (r.method != "GET" && r.method != "HEAD") || r.wantsWebSocket();
+}
 std::string makeDirectCookie(const std::string& token, bool secure) {
     std::string c = "tr_direct=" + token + "; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000";
     if (secure) c += "; Secure";
@@ -270,7 +274,7 @@ void registerTailnetAuth(http::Server& server, HostState& state) {
             }
         }
         if (!allowed || r.has_header("Tailscale-Funnel-Request") ||
-            (r.method != "GET" && r.method != "HEAD" && r.get_header_value("Origin") != (hostLocal ? "http://" : "https://") + host)) {
+            (needsSameOrigin(r) && r.get_header_value("Origin") != (hostLocal ? "http://" : "https://") + host)) {
             replyError(res, "Private same-origin connection required", 403);
             return http::Server::HandlerResponse::Handled;
         }
@@ -409,7 +413,7 @@ void registerDirectAuth(http::Server& srv, HostState& state) {
                 replyAuthError(res, "Authentication required.", 401);
                 return http::Server::HandlerResponse::Handled;
             }
-            if (r.method != "GET" && r.method != "HEAD") {
+            if (needsSameOrigin(r)) {
                 if (!originMatches(r.get_header_value("Origin"), origin)) {
                     replyError(res, "Open this action from TailRemote.", 403);
                     return http::Server::HandlerResponse::Handled;

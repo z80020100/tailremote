@@ -230,7 +230,11 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
             std::lock_guard lock(mutex);
             if (!sessions.contains(key)) return replyError(res, "Session closed", 404);
         }
-        if (!offer["sdp"].isString()) return failOffer("Missing sdp");
+        std::optional<std::string> remoteSdp;
+        if (offer.str("transport") != "stream") {
+            if (!offer["sdp"].isString()) return failOffer("Missing sdp");
+            remoteSdp = offer.str("sdp");
+        }
         std::string codec = offer.str("codec");
         std::string preferred = offer.str("preferredCodec");
         int hevcLevel = 0;
@@ -250,7 +254,7 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         }
         const bool hdr = offer.boolean("hdr", false);
         std::string sdp, ansErr;
-        if (!session->answer(offer.str("sdp"), ip, offer.boolean("audio",false), sdp, ansErr,
+        if (!session->answer(remoteSdp, ip, offer.boolean("audio",false), sdp, ansErr,
                              codec, preferred, isDirect, hevcLevel, maxWidth, maxHeight, hdr)) {
             return failOffer(ansErr.empty() ? "Session offer failed" : ansErr);
         }
@@ -281,8 +285,8 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
             displaced.clear();
         }
         auto doc = MutJsonDoc::object();
-        doc.root().set("sessionID", key)
-                  .set("sdp", sdp);
+        doc.root().set("sessionID", key);
+        if (remoteSdp) doc.root().set("sdp", sdp);
         reply(res, doc);
     });
     auto sessionRoute = [&, ownerOf](const Req& r, Res& res) {
@@ -349,6 +353,14 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
             auto outDoc = MutJsonDoc::object();
             outDoc.root().set("sdp", sdp);
             return reply(res, outDoc);
+        }
+        if (r.path.ends_with("/socket")) {
+            if (!session->awaitsStream()) return replyError(res, "Session closed", 404);
+            const bool accepted = res.webSocket(r, [weak = std::weak_ptr(session)](const auto& connection, const auto& read) {
+                Session::serveStream(weak, connection, read);
+            });
+            if (!accepted) replyError(res, "WebSocket required.", 426);
+            return;
         }
         auto& s = *session->stats;
         std::lock_guard lock(s.mutex);
@@ -550,6 +562,7 @@ void registerSessionRoutes(http::Server& srv, bool isDirect, HostState& state) {
         res.set_header("Content-Disposition", "attachment; filename=\"" + ascii + "\"; filename*=UTF-8''" + encoded);
     });
     srv.Get("/api/sessions/{session}/stats", sessionRoute);
+    srv.Get("/api/sessions/{session}/socket", sessionRoute);
     srv.Post("/api/sessions/{session}/audio", sessionRoute);
     srv.Post("/api/sessions/{session}/stream", sessionRoute);
     srv.Post("/api/sessions/{session}/display", sessionRoute);

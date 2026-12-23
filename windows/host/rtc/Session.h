@@ -3,6 +3,7 @@
 #include "Input.h"
 #include "Loopback.h"
 #include "RtcMedia.h"
+#include "TailHTTP.h"
 #include <tailrtc.h>
 #include <atomic>
 #include <chrono>
@@ -57,11 +58,19 @@ public:
                        std::optional<bool> showCursor = std::nullopt,
                        std::optional<std::string> expectedDisplayId = std::nullopt);
     std::string currentDisplayId() const;
-    bool answer(const std::string& offer, const std::string& ip, bool audio,
+    // An absent offer selects stream mode. That mode carries the session over a WebSocket in place of WebRTC.
+    bool answer(const std::optional<std::string>& offer, const std::string& ip, bool audio,
                 std::string& sdpOut, std::string& errOut,
                 const std::string& codec = "", const std::string& preferredCodec = "",
                 bool direct = false, int hevcLevel = 0, int maxWidth = 0, int maxHeight = 0,
                 bool hdr = false);
+    // True while a stream-mode session waits for its viewer connection.
+    bool awaitsStream() const;
+    // Carries a stream-mode session over the viewer connection until either side ends it.
+    static void serveStream(const std::weak_ptr<Session>& weak, const std::shared_ptr<http::UpgradedStream>& connection,
+                            const http::ContentReader& read);
+    // Asks a stream-mode viewer for a sign of life. Does nothing in a WebRTC session.
+    void pingViewer();
     std::shared_ptr<StreamStats> stats = std::make_shared<StreamStats>();
     SessionDiag diagnostics() const;
     bool expired() const;
@@ -72,6 +81,7 @@ public:
 
 private:
     friend struct SessionBitrateTestAccess;
+    friend struct SessionStreamTestAccess;
     static void onConnectedCb(void* ud);
     static void onDisconnectedCb(void* ud);
     static void onRequestKeyframeCb(void* ud);
@@ -80,6 +90,7 @@ private:
     static void onDataChannelMessageCb(void* ud, const uint8_t* data, size_t len);
 
     void closeSession();
+    bool startStream(const std::shared_ptr<http::UpgradedStream>& connection);
     void configureStream(int fps, int maxBitrate);
     void startVideoLocked(VideoCodec codec, H264Profile h264Profile, CaptureFitPolicy fitPolicy, bool hdr = false);
     void syncAudioLocked(bool wantAudio);
@@ -88,6 +99,9 @@ private:
     Display display_;
     Input input_;
     tailrtc_t* transport_ = nullptr;
+    bool streamMode_ = false;
+    std::shared_ptr<http::UpgradedStream> streamConnection_;
+    std::atomic<uint64_t> pingsSent_{0};
     tailrtc_video_codec_t negotiatedCodec_ = TAILRTC_CODEC_H264;
     CaptureFitPolicy fitPolicy_{};
     std::unique_ptr<VideoPipeline> video_;

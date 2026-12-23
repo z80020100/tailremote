@@ -568,6 +568,8 @@ bool serve(bool test, std::atomic_bool& quitting, void* fixtureWindow, const cha
                             expired.push_back(std::move(it->second.session));
                             it = sessions.erase(it);
                         } else {
+                            // A ping after the check gives the viewer until the next check to answer.
+                            it->second.session->pingViewer();
                             ++it;
                         }
                     }

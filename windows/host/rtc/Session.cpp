@@ -95,6 +95,7 @@ Session::~Session() {
         tailrtc_destroy(transport_);
         transport_ = nullptr;
     }
+    if (streamConnection_) streamConnection_->close();
     input_.close();
     if (timerPeriodActive_) {
         timeEndPeriod(1);
@@ -251,7 +252,7 @@ void Session::syncAudioLocked(bool wantAudio) {
     }
 }
 
-bool Session::answer(const std::string& offer, const std::string& ip, bool audio,
+bool Session::answer(const std::optional<std::string>& offer, const std::string& ip, bool audio,
                      std::string& sdpOut, std::string& errOut,
                      const std::string& codec, const std::string& preferredCodec, bool direct,
                      int hevcLevel, int maxWidth, int maxHeight, bool hdr) {
@@ -263,6 +264,10 @@ bool Session::answer(const std::string& offer, const std::string& ip, bool audio
     if (ip.empty()) {
         errOut = direct ? "No local network interface IP available"
                         : "No Tailscale IPv4 address available";
+        return false;
+    }
+    if (!offer && offered_.load(std::memory_order_acquire)) {
+        errOut = "Stream mode requires a new session";
         return false;
     }
 
@@ -309,14 +314,17 @@ bool Session::answer(const std::string& offer, const std::string& ip, bool audio
         tailrtc_set_tailscale_only(transport_, tailscaleOnly ? 1 : 0);
         tailrtc_set_bitrate_limits(transport_, 300000u, static_cast<uint32_t>(std::max(300000, maxBitrate_)));
 
-        int rc = tailrtc_handle_offer(transport_, offer.c_str(), hostIps, 1,
-                                      answerBuf.data(), answerBuf.size());
-        if (rc != 0) {
-            errOut = "Invalid SDP offer (code " + std::to_string(rc) + ")";
-            return false;
+        if (offer) {
+            int rc = tailrtc_handle_offer(transport_, offer->c_str(), hostIps, 1,
+                                          answerBuf.data(), answerBuf.size());
+            if (rc != 0) {
+                errOut = "Invalid SDP offer (code " + std::to_string(rc) + ")";
+                return false;
+            }
+            remoteIceUfrag_ = extractSdpAttr(*offer, "a=ice-ufrag:");
+            remoteIcePwd_ = extractSdpAttr(*offer, "a=ice-pwd:");
         }
-        remoteIceUfrag_ = extractSdpAttr(offer, "a=ice-ufrag:");
-        remoteIcePwd_ = extractSdpAttr(offer, "a=ice-pwd:");
+        streamMode_ = !offer;
         offered_.store(true, std::memory_order_release);
         rateConfigured_ = true;
 
@@ -340,14 +348,14 @@ bool Session::answer(const std::string& offer, const std::string& ip, bool audio
         startVideoLocked(encCodec, h264Profile, fitPolicy_, hdrPipeline);
         syncAudioLocked(audio && st.audio_enabled != 0);
     } else {
-        const std::string newUfrag = extractSdpAttr(offer, "a=ice-ufrag:");
-        const std::string newPwd = extractSdpAttr(offer, "a=ice-pwd:");
+        const std::string newUfrag = extractSdpAttr(*offer, "a=ice-ufrag:");
+        const std::string newPwd = extractSdpAttr(*offer, "a=ice-pwd:");
         if ((!remoteIceUfrag_.empty() && !newUfrag.empty() && newUfrag != remoteIceUfrag_) ||
             (!remoteIcePwd_.empty() && !newPwd.empty() && newPwd != remoteIcePwd_)) {
             errOut = "ICE restart requires a new session";
             return false;
         }
-        int rc = tailrtc_renegotiate_offer(transport_, offer.c_str(), hostIps, 1,
+        int rc = tailrtc_renegotiate_offer(transport_, offer->c_str(), hostIps, 1,
                                            answerBuf.data(), answerBuf.size());
         if (rc != 0) {
             errOut = "SDP renegotiation failed (code " + std::to_string(rc) + ")";
@@ -361,6 +369,38 @@ bool Session::answer(const std::string& offer, const std::string& ip, bool audio
     answerBuf.resize(std::strlen(answerBuf.c_str()));
     sdpOut = std::move(answerBuf);
     return true;
+}
+
+bool Session::awaitsStream() const {
+    std::lock_guard lock(negotiation_);
+    return streamMode_ && !streamConnection_ && !closed_.load(std::memory_order_acquire);
+}
+
+bool Session::startStream(const std::shared_ptr<http::UpgradedStream>& connection) {
+    std::lock_guard lock(negotiation_);
+    if (!streamMode_ || streamConnection_) return false;
+    // The engine keeps this pointer until tailrtc_destroy().
+    streamConnection_ = connection;
+    const tailrtc_stream_io_t io{connection.get(), [](void* ud, const uint8_t* data, size_t len) {
+        return static_cast<http::UpgradedStream*>(ud)->write(data, len) ? 0 : -1;
+    }};
+    return tailrtc_start_stream(transport_, &io) == 0;
+}
+
+void Session::serveStream(const std::weak_ptr<Session>& weak, const std::shared_ptr<http::UpgradedStream>& connection,
+                          const http::ContentReader& read) {
+    if (auto session = weak.lock(); !session || !session->startStream(connection)) return;
+    // Holding the session only during a call lets the host end it while this thread waits for the viewer.
+    read([&](const char* data, size_t len) {
+        auto session = weak.lock();
+        return session && tailrtc_stream_receive(session->transport_, reinterpret_cast<const uint8_t*>(data), len) == 0;
+    });
+    // The engine reports only an end that the viewer framed. A lost connection ends here.
+    if (auto session = weak.lock()) session->closeSession();
+}
+
+void Session::pingViewer() {
+    if (tailrtc_stream_ping(transport_) == 0) pingsSent_.fetch_add(1, std::memory_order_relaxed);
 }
 
 void Session::configureStream(int fps, int cap) {
@@ -485,8 +525,9 @@ bool Session::expired() const {
     const uint64_t signals = st.rtcp_rr_received + st.pli_count + st.fir_count + st.nack_count +
                              peerEventCount_.load(std::memory_order_relaxed);
     std::lock_guard lock(livenessMutex_);
-    return isActiveStreamPeerTimedOut(liveness_, GetTickCount64(), st.connected != 0,
-                                      st.rtcp_rr_received, signals, st.frames_sent);
+    // The engine sends no frame to a silent stream viewer. The pings then show that the viewer owes an answer.
+    return isActiveStreamPeerTimedOut(liveness_, GetTickCount64(), st.connected != 0, st.rtcp_rr_received, signals,
+                                      st.frames_sent + pingsSent_.load(std::memory_order_relaxed));
 }
 
 SessionDiag Session::diagnostics() const {
