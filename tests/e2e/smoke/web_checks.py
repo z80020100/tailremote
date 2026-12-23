@@ -869,6 +869,7 @@ def run_unmute_gesture_check(
     try:
         for saved_prefs, gesture, expected_offers in (
             ('{"audio": true}', "letter key", [True]),
+            ('{"audio": true}', "sound button", [True]),
             # A session that started without sound gets it only in a new offer.
             ('{"audio": false}', "sound button", [False, True]),
         ):
