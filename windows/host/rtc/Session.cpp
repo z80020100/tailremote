@@ -346,7 +346,7 @@ bool Session::answer(const std::optional<std::string>& offer, const std::string&
                                  negotiatedCodec_ == TAILRTC_CODEC_H265 &&
                                  st.negotiated_h265_profile_id == 2;
         startVideoLocked(encCodec, h264Profile, fitPolicy_, hdrPipeline);
-        syncAudioLocked(audio && st.audio_enabled != 0);
+        syncAudioLocked(audio && (streamMode_ || st.audio_enabled != 0));
     } else {
         const std::string newUfrag = extractSdpAttr(*offer, "a=ice-ufrag:");
         const std::string newPwd = extractSdpAttr(*offer, "a=ice-pwd:");

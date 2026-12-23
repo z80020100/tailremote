@@ -32,6 +32,7 @@ struct SessionStreamTestAccess {
     }
     // A session drops each message that it sends before this point.
     static bool isOpen(const Session& s) { return s.dcOpen_; }
+    static bool capturesSound(const Session& s) { return s.loopback_.running(); }
 };
 } // namespace tv
 
@@ -390,6 +391,19 @@ void testStreamOfferOpensOneSocketForItsOwner() {
     CHECK(owner.ended());
 }
 
+void testStreamOfferCapturesSoundOnlyOnRequest() {
+    Host host;
+    for (const std::string audio : {"false", "true"}) {
+        const auto accepted = Viewer(host.tailnetServer->port()).ask(request("POST", "/api/offer", Host::tailnetHeaders(),
+            "{\"displayID\":\"test-display\",\"fps\":30,\"transport\":\"stream\",\"audio\":" + audio + "}"));
+        CHECK(accepted.status == 200);
+        std::lock_guard lock(host.state.mutex);
+        const auto session = host.state.sessions[JsonDoc::parse(accepted.body).root().str("sessionID")].session;
+        CHECK(session);
+        CHECK(SessionStreamTestAccess::capturesSound(*session) == (audio == "true"));
+    }
+}
+
 void testSocketCarriesMessagesAndInput() {
     InputLog log;
     Host host;
@@ -479,6 +493,7 @@ int main() {
     testStalledPeerClosesTheStreamAtTheQueueLimit();
     testSocketNeedsTheSameOriginAndTheOwner();
     testStreamOfferOpensOneSocketForItsOwner();
+    testStreamOfferCapturesSoundOnlyOnRequest();
     testSocketCarriesMessagesAndInput();
     testRemovedSessionDeliversItsLastMessage();
     testOnlyASilentViewerExpires();
