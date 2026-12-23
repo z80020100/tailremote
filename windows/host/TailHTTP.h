@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -41,20 +42,44 @@ struct Request {
     std::string get_header_value(std::string_view key) const;
     bool has_param(const std::string& key) const { return params.contains(key); }
     std::string get_param_value(const std::string& key) const;
+    bool wantsWebSocket() const;
 };
 using Sink = std::function<bool(const char*, size_t)>;
 using ContentReader = std::function<bool(const Sink&)>;
+
+// The send side of a connection after a 101 response.
+class UpgradedStream {
+public:
+    // Only a stuck peer reaches this limit because a session stops sending video long before it.
+    static constexpr size_t maxQueuedBytes = 16 * 1024 * 1024;
+    // Queues bytes in call order and does not block. Closes the stream and returns false when the queue is full.
+    bool write(const uint8_t* data, size_t len);
+    // Ends the stream after the queued bytes.
+    void close();
+private:
+    friend class Server;
+    void drain(SOCKET socket);
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    std::string queued_;
+    bool closed_ = false;
+};
+using UpgradeHandler = std::function<void(const std::shared_ptr<UpgradedStream>&, const ContentReader&)>;
+
 struct Response {
     int status = 200;
     Fields headers;
     std::string body;
     uint64_t fileSize{};
     std::function<bool(const Sink&)> provider;
+    UpgradeHandler upgrade;
     const std::atomic<bool>* stopFlag = nullptr;
     void set_header(std::string key, std::string value) { headers[std::move(key)] = std::move(value); }
     void set_content(std::string data, std::string type);
     bool file(const std::wstring& path, std::string type);
     bool file(HANDLE handle, std::string type);
+    // Hands the connection to `handler` after the response. Returns false when the request is not a WebSocket handshake.
+    bool webSocket(const Request& req, UpgradeHandler handler);
 };
 
 class Server {

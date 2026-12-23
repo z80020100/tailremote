@@ -1,10 +1,12 @@
 #include "TailHTTP.h"
 #include "WinFs.h"
+#include <tailrtc.h>
 #include <ws2tcpip.h>
 #include <algorithm>
 #include <array>
 #include <charconv>
 #include <thread>
+#include <utility>
 
 namespace tv::http {
 namespace {
@@ -232,10 +234,10 @@ bool match(View pattern, Request& r) {
     r.segment = path;
     return true;
 }
-bool closeRequested(const Request& req) {
+bool connectionHas(const Request& req, View option) {
     auto value = lower(req.get_header_value("connection"));
     View list(value);
-    while (!list.empty()) if (trim(take(list, ',')) == "close") return true;
+    while (!list.empty()) if (trim(take(list, ',')) == option) return true;
     return false;
 }
 bool respond(SOCKET s, Response& res, bool head, bool close) {
@@ -246,7 +248,8 @@ bool respond(SOCKET s, Response& res, bool head, bool close) {
     if (!hasCacheControl) res.set_header("Cache-Control", "no-store");
     res.set_header("X-Content-Type-Options", "nosniff");
     res.set_header("X-Frame-Options", "DENY");
-    res.set_header("Content-Length", std::to_string(res.provider ? res.fileSize : res.body.size()));
+    // RFC 9110 section 8.6 forbids Content-Length in a 1xx response.
+    if (!res.upgrade) res.set_header("Content-Length", std::to_string(res.provider ? res.fileSize : res.body.size()));
     if (close) res.set_header("Connection", "close");
     std::string out = "HTTP/1.1 " + std::to_string(res.status) + " \r\n";
     for (const auto& [k, v] : res.headers) out += k + ": " + v + "\r\n";
@@ -260,9 +263,8 @@ bool respond(SOCKET s, Response& res, bool head, bool close) {
     if (res.provider) return res.provider([s](const char* p, size_t n){ return writeAll(s, {p, n}); });
     return writeAll(s, res.body);
 }
-void lingerClose(SOCKET s) {
+void lingerClose(SOCKET s, DWORD ms = 100) {
     shutdown(s, SD_SEND);
-    DWORD ms = 100;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&ms), sizeof(ms));
     char buf[8192];
     auto deadline = GetTickCount64() + ms;
@@ -356,6 +358,39 @@ std::string Request::get_param_value(const std::string& k) const {
     auto it = params.find(k);
     return it == params.end() ? "" : it->second;
 }
+bool Request::wantsWebSocket() const {
+    return method == "GET" && lower(get_header_value("upgrade")) == "websocket";
+}
+bool UpgradedStream::write(const uint8_t* data, size_t len) {
+    std::lock_guard lock(mutex_);
+    if (!closed_ && queued_.size() + len > maxQueuedBytes) {
+        closed_ = true;
+        queued_.clear();
+    }
+    if (!closed_) queued_.append(reinterpret_cast<const char*>(data), len);
+    changed_.notify_one();
+    return !closed_;
+}
+void UpgradedStream::close() {
+    std::lock_guard lock(mutex_);
+    closed_ = true;
+    changed_.notify_one();
+}
+void UpgradedStream::drain(SOCKET socket) {
+    std::string sending;
+    std::unique_lock lock(mutex_);
+    for (;;) {
+        changed_.wait(lock, [&]{ return closed_ || !queued_.empty(); });
+        if (queued_.empty()) break;
+        sending.clear();
+        sending.swap(queued_);
+        lock.unlock();
+        const bool sent = writeAll(socket, sending);
+        lock.lock();
+        if (!sent) { closed_ = true; break; }
+    }
+    shutdown(socket, SD_SEND);
+}
 void Response::set_content(std::string data, std::string type) {
     provider = {};
     body = std::move(data);
@@ -392,6 +427,22 @@ bool Response::file(const std::wstring& path, std::string type) {
     HANDLE raw = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                              FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     return file(raw, std::move(type));
+}
+bool Response::webSocket(const Request& req, UpgradeHandler handler) {
+    char accept[29];
+    const bool valid = req.wantsWebSocket() && connectionHas(req, "upgrade") &&
+                       req.get_header_value("sec-websocket-version") == "13" &&
+                       tailrtc_stream_accept_key(req.get_header_value("sec-websocket-key").c_str(), accept) == 0;
+    set_header("Upgrade", "websocket");
+    set_header("Connection", "Upgrade");
+    if (!valid) {
+        set_header("Sec-WebSocket-Version", "13");
+        return false;
+    }
+    set_header("Sec-WebSocket-Accept", accept);
+    status = 101;
+    upgrade = std::move(handler);
+    return true;
 }
 void Server::mount(const std::wstring& path) {
     root = fs::canonicalPath(path);
@@ -442,7 +493,7 @@ void Server::serve(SOCKET s, std::string peer, int port) {
         bool chunked = req.has_header("transfer-encoding");
         bool consumed = !chunked && !req.contentLength;
         auto expect = lower(req.get_header_value("expect"));
-        bool close = status != 200 || closeRequested(req);
+        bool close = status != 200 || connectionHas(req, "close");
         ContentReader read = [&](const Sink& sink) {
             if (consumed) return true;
             if (!expect.empty() && !writeAll(s, "HTTP/1.1 100 Continue\r\n\r\n")) return false;
@@ -476,6 +527,22 @@ void Server::serve(SOCKET s, std::string peer, int port) {
         close |= !consumed;
         if (!respond(s, res, req.method == "HEAD", close)) break;
         if (close) { lingerClose(s); break; }
+        if (res.upgrade) {
+            auto stream = std::make_shared<UpgradedStream>();
+            std::thread sender([&]{ stream->drain(s); });
+            res.upgrade(stream, [&](const Sink& sink) {
+                while (input.refill()) {
+                    auto received = std::exchange(input.pending, {});
+                    if (!sink(received.data(), received.size())) return false;
+                }
+                return true;
+            });
+            stream->close();
+            sender.join();
+            // A close with unread peer bytes resets the connection and can drop the last sent bytes.
+            lingerClose(s, 2000);
+            break;
+        }
     }
 }
 Server::Server() {
