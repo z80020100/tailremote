@@ -31,8 +31,9 @@ filename downloads; missing tokens; stalled downloads, independent connection
 progress and file release; static MIME types, HEAD lengths and traversal; Host,
 Origin, forwarding and Funnel checks; Direct bootstrap, auth cookies, rotation,
 file auth, rate limiting, configuration hot swap, rollback and disable; API size
-boundaries and malformed JSON/framing; coalesced requests; and 20 concurrent mixed
-requests. Upload collision and filename sanitization behavior is also checked.
+boundaries and malformed JSON/framing; the viewer transports in the host status;
+coalesced requests; and 20 concurrent mixed requests. Upload collision and filename
+sanitization behavior is also checked.
 
 The suite requires immediate final responses for rejected Expect requests and
 connection closure after ambiguous framing or rejection with an unread body.

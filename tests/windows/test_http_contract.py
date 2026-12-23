@@ -432,5 +432,7 @@ class HTTPContract(unittest.TestCase):
         self.assertEqual(self.request('/api/status')[0], 200)
         self.assertEqual(self.request('/api/direct', 'POST', {}, b'{}')[0], 403)
         self.assertEqual(self.post('/api/direct', b'{}')[0], 200)
+    def test_status_lists_viewer_transports(self):
+        self.assertEqual(json.loads(self.request('/api/status')[2])['transports'], ['webrtc', 'stream'])
 
 if __name__ == '__main__': unittest.main(verbosity=2)

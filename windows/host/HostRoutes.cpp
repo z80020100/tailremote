@@ -287,6 +287,7 @@ void registerCommonRoutes(http::Server& srv, bool isDirect, HostState& state) {
         auto codecs = payload.addArr("codecs");
         if (rtc.hevcSupported()) codecs.push("H265");
         codecs.push("H264");
+        payload.addArr("transports").push("webrtc").push("stream");
         payload.set("sameDevice", hostLocal && !test)
                .set("localSettings", hostLocal);
         auto screens = payload.addArr("displays");
