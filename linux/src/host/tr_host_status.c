@@ -83,6 +83,11 @@ static char *build_status_json(tr_host_t *host, const tailhttp_req_t *req, bool 
     tr_jb_str(&jb, "H264");
     tr_jb_arr_end(&jb);
 
+    tr_jb_kv_arr_begin(&jb, "transports");
+    tr_jb_str(&jb, "webrtc");
+    tr_jb_str(&jb, "stream");
+    tr_jb_arr_end(&jb);
+
     tr_jb_kv_bool(&jb, "sameDevice", local && !host->cfg.allow_local_offer);
     tr_jb_kv_bool(&jb, "localSettings", local);
 
