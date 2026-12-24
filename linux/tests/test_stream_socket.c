@@ -56,6 +56,8 @@ static struct {
     void *packet_userdata;
     bool encoder_ignores_keyframe_request;
     bool keyframe_requested;
+    tr_audio_pkt_cb on_sound;
+    void *sound_userdata;
     atomic_int key_presses;
     atomic_int inputs_destroyed;
 } g_backend;
@@ -119,11 +121,12 @@ bool tr_encoder_supports_hevc(void) { return false; }
 void tr_encoder_destroy(tr_encoder_t *enc) { (void)enc; }
 
 tr_audio_t *tr_audio_create(tr_audio_pkt_cb on_opus_pkt, void *userdata) {
-    (void)on_opus_pkt; (void)userdata;
-    return NULL;
+    g_backend.sound_userdata = userdata;
+    g_backend.on_sound = on_opus_pkt;
+    return (tr_audio_t *)&g_backend;
 }
 int tr_audio_start(tr_audio_t *audio) { (void)audio; return 0; }
-void tr_audio_stop(tr_audio_t *audio) { (void)audio; }
+void tr_audio_stop(tr_audio_t *audio) { (void)audio; g_backend.on_sound = NULL; }
 void tr_audio_destroy(tr_audio_t *audio) { (void)audio; }
 
 tr_input_t *tr_input_create(void) { return NULL; }
@@ -496,6 +499,20 @@ static void test_stream_offer_needs_no_sdp(void) {
     stop_host(host);
 }
 
+static void test_stream_offer_captures_sound_only_on_request(void) {
+    tr_host_t *host = start_host();
+    offer_stream(host, ",\"audio\":false");
+    CHECK(!g_backend.on_sound);
+    const session_t session = offer_stream(host, ",\"audio\":true");
+    CHECK(g_backend.on_sound);
+
+    int fd = open_socket(host, &session);
+    g_backend.on_sound((const uint8_t *)"opus", 4, 0, g_backend.sound_userdata);
+    expect_frame(fd, 0x2, "\x04opus", 5);
+    close(fd);
+    stop_host(host);
+}
+
 static void test_socket_carries_messages_and_input(void) {
     tr_host_t *host = start_host();
     const session_t session = offer_stream(host, "");
@@ -639,6 +656,7 @@ int main(void) {
     test_stalled_peer_closes_the_stream_at_the_queue_limit();
     test_socket_needs_the_same_origin_and_the_owner();
     test_stream_offer_needs_no_sdp();
+    test_stream_offer_captures_sound_only_on_request();
     test_socket_carries_messages_and_input();
     test_keyframe_request_redraws_a_still_screen();
     test_replaced_session_delivers_its_last_message();

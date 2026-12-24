@@ -409,7 +409,7 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
         tr_input_set_portal_session(s->input, tr_capture_get_portal_session(new_cap));
     }
 
-    if (want_audio && rstats.audio_enabled) {
+    if (want_audio && (stream_mode || rstats.audio_enabled)) {
         tr_host_start_audio(s);
     }
 
