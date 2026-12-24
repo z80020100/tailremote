@@ -96,6 +96,7 @@ add_library(tailhttp STATIC
   src/tailhttp/tailhttp.c
   src/tailhttp/tailhttp_request.c
   src/tailhttp/tailhttp_response.c
+  src/tailhttp/tailhttp_upgrade.c
 )
 target_include_directories(tailhttp
   PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src"
@@ -111,7 +112,7 @@ target_compile_options(tailhttp PRIVATE
 target_link_options(tailhttp INTERFACE
   $<$<AND:$<CONFIG:Release>,$<C_COMPILER_ID:GNU>>:-flto=auto>
 )
-target_link_libraries(tailhttp PRIVATE pthread)
+target_link_libraries(tailhttp PRIVATE tailrtc pthread)
 
 set(TR_WOL_SOURCES
   src/wol/tr_wol.c
@@ -582,6 +583,15 @@ if(BUILD_TESTING)
   )
   target_link_libraries(test_host_media_wire PRIVATE pthread m)
   add_test(NAME test_host_media_wire COMMAND test_host_media_wire)
+
+  add_executable(test_stream_socket
+    tests/test_stream_socket.c
+    src/tr_json.c
+  )
+  target_compile_definitions(test_stream_socket PRIVATE _GNU_SOURCE)
+  target_compile_options(test_stream_socket PRIVATE -Wall -Wextra -Werror)
+  target_link_libraries(test_stream_socket PRIVATE tailhttp pthread)
+  add_test(NAME test_stream_socket COMMAND test_stream_socket)
 
   find_package(Python3 COMPONENTS Interpreter QUIET)
   if(Python3_Interpreter_FOUND)

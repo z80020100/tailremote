@@ -1,6 +1,6 @@
 #include "tailhttp_request_internal.h"
 
-static int64_t monotonic_ms(void) {
+int64_t tailhttp_monotonic_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
@@ -18,13 +18,13 @@ ssize_t tailhttp_recv_interruptible(tailhttp_conn_t *conn, void *buf, size_t len
         break;
     }
 
-    int64_t deadline_ms = monotonic_ms() + timeout_ms;
+    int64_t deadline_ms = tailhttp_monotonic_ms() + timeout_ms;
     for (;;) {
         if (conn->srv && !atomic_load_explicit(&conn->srv->running, memory_order_relaxed)) {
             return -1;
         }
-        int64_t rem_ms = deadline_ms - monotonic_ms();
-        if (rem_ms <= 0) return -1;
+        int64_t rem_ms = deadline_ms - tailhttp_monotonic_ms();
+        if (rem_ms <= 0) return TAILHTTP_RECV_TIMED_OUT;
         int slice = rem_ms > TAILHTTP_POLL_SLICE_MS ? TAILHTTP_POLL_SLICE_MS : (int)rem_ms;
         struct pollfd pfd;
         pfd.fd = conn->fd;
@@ -49,7 +49,7 @@ ssize_t tailhttp_recv_interruptible(tailhttp_conn_t *conn, void *buf, size_t len
     }
 }
 
-static ssize_t recv_more(tailhttp_conn_t *conn, uint8_t *dst, size_t max_len) {
+ssize_t tailhttp_recv_more(tailhttp_conn_t *conn, void *dst, size_t max_len, int timeout_ms) {
     if (conn->rx_pos < conn->rx_len) {
         size_t avail = conn->rx_len - conn->rx_pos;
         size_t take = avail < max_len ? avail : max_len;
@@ -57,7 +57,7 @@ static ssize_t recv_more(tailhttp_conn_t *conn, uint8_t *dst, size_t max_len) {
         conn->rx_pos += take;
         return (ssize_t)take;
     }
-    return tailhttp_recv_interruptible(conn, dst, max_len, TAILHTTP_RECV_TIMEOUT_MS);
+    return tailhttp_recv_interruptible(conn, dst, max_len, timeout_ms);
 }
 
 typedef enum {
@@ -147,6 +147,11 @@ const char *tailhttp_header(const tailhttp_req_t *req, const char *name) {
         }
     }
     return NULL;
+}
+
+bool tailhttp_wants_websocket(const tailhttp_req_t *req) {
+    const char *upgrade = tailhttp_header(req, "Upgrade");
+    return upgrade && strcasecmp(upgrade, "websocket") == 0 && strcmp(req->method, "GET") == 0;
 }
 
 bool tailhttp_query_param(const tailhttp_req_t *req, const char *key, char *out, size_t out_cap) {
@@ -271,7 +276,7 @@ int tailhttp_stream_body(tailhttp_conn_t *conn, tailhttp_body_chunk_cb cb, void 
             unsigned long long rem = chunk_size;
             while (rem > 0) {
                 size_t want = rem > sizeof(buf) ? sizeof(buf) : (size_t)rem;
-                ssize_t n = recv_more(conn, buf, want);
+                ssize_t n = tailhttp_recv_more(conn, buf, want, TAILHTTP_RECV_TIMEOUT_MS);
                 if (n <= 0) {
                     conn->keep_alive = false;
                     return -1;
@@ -297,7 +302,7 @@ int tailhttp_stream_body(tailhttp_conn_t *conn, tailhttp_body_chunk_cb cb, void 
     int64_t rem = conn->content_length;
     while (rem > 0) {
         size_t want = (uint64_t)rem > sizeof(buf) ? sizeof(buf) : (size_t)rem;
-        ssize_t n = recv_more(conn, buf, want);
+        ssize_t n = tailhttp_recv_more(conn, buf, want, TAILHTTP_RECV_TIMEOUT_MS);
         if (n <= 0) {
             conn->keep_alive = false;
             return -1;
@@ -321,7 +326,7 @@ void tailhttp_free_req(tailhttp_req_t *req) {
     memset(req, 0, sizeof(*req));
 }
 
-static bool connection_has_token(const tailhttp_req_t *req, const char *token) {
+bool tailhttp_connection_has_token(const tailhttp_req_t *req, const char *token) {
     size_t tlen = strlen(token);
     for (size_t i = 0; i < req->header_count; ++i) {
         if (strcasecmp(req->headers[i].name, "Connection") != 0) continue;
@@ -493,8 +498,8 @@ parse_status_t tailhttp_parse_request_head(tailhttp_conn_t *conn, tailhttp_req_t
         return PARSE_BAD_REQUEST;
     }
 
-    bool wants_close = connection_has_token(req, "close");
-    bool wants_keep = connection_has_token(req, "keep-alive");
+    bool wants_close = tailhttp_connection_has_token(req, "close");
+    bool wants_keep = tailhttp_connection_has_token(req, "keep-alive");
     conn->keep_alive = wants_close ? false : (is_http11 ? true : wants_keep);
     conn->content_length = req->content_length;
     conn->chunked = req->chunked;

@@ -137,6 +137,7 @@ void tailhttp_pacer_pace(tailhttp_conn_t *conn, size_t bytes, bool check_rdhup) 
 static const char *status_text(int status) {
     switch (status) {
     case 100: return "Continue";
+    case 101: return "Switching Protocols";
     case 103: return "Early Hints";
     case 200: return "OK";
     case 201: return "Created";
@@ -153,6 +154,7 @@ static const char *status_text(int status) {
     case 412: return "Precondition Failed";
     case 413: return "Payload Too Large";
     case 422: return "Unprocessable Entity";
+    case 426: return "Upgrade Required";
     case 429: return "Too Many Requests";
     case 431: return "Request Header Fields Too Large";
     case 500: return "Internal Server Error";

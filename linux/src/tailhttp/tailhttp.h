@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -33,6 +34,7 @@ typedef struct {
 
 typedef struct tailhttp_conn tailhttp_conn_t;
 typedef struct tailhttp_server tailhttp_server_t;
+typedef struct tailhttp_upgraded_stream tailhttp_upgraded_stream_t;
 
 typedef bool (*tailhttp_body_chunk_cb)(const uint8_t *data, size_t len, void *userdata);
 typedef void (*tailhttp_handler_cb)(tailhttp_conn_t *conn, const tailhttp_req_t *req, void *userdata);
@@ -68,6 +70,20 @@ int tailhttp_send_error(tailhttp_conn_t *conn, int status, const char *message,
 int tailhttp_send_file(tailhttp_conn_t *conn, const char *filepath, const char *content_type,
                        const char *extra_headers);
 int tailhttp_serve_static(tailhttp_conn_t *conn, const char *web_dir, const char *req_path);
+
+bool tailhttp_wants_websocket(const tailhttp_req_t *req);
+/*
+ * Completes a WebSocket handshake and returns the byte stream that the connection then carries.
+ * Answers 426 and returns NULL when the request is not a complete handshake.
+ * The request handler must destroy the stream before it returns.
+ */
+tailhttp_upgraded_stream_t *tailhttp_upgrade_websocket(tailhttp_conn_t *conn, const tailhttp_req_t *req);
+/* Returns the byte count, 0 when nothing arrived in time, or -1 once the stream ended. */
+ssize_t tailhttp_upgraded_stream_read(tailhttp_upgraded_stream_t *stream, void *buf, size_t cap, int timeout_ms);
+/* Queues bytes in call order and does not block. Closes the stream and returns false when the queue is full. */
+bool tailhttp_upgraded_stream_write(tailhttp_upgraded_stream_t *stream, const uint8_t *data, size_t len);
+/* Ends the stream after the queued bytes. */
+void tailhttp_upgraded_stream_destroy(tailhttp_upgraded_stream_t *stream);
 
 bool tailhttp_const_time_eq(const char *a, const char *b);
 bool tailhttp_origin_matches(const char *origin_hdr, const char *expected_origin);

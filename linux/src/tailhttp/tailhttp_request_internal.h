@@ -27,6 +27,7 @@
 #define TAILHTTP_INITIAL_IDLE_MS   30000
 #define TAILHTTP_RECV_TIMEOUT_MS   30000
 #define TAILHTTP_POLL_SLICE_MS     100
+#define TAILHTTP_RECV_TIMED_OUT    (-2)
 
 typedef enum {
     PARSE_OK = 0,
@@ -36,6 +37,11 @@ typedef enum {
 } parse_status_t;
 
 
+int64_t tailhttp_monotonic_ms(void);
+/* Returns 0 at the end of the connection, TAILHTTP_RECV_TIMED_OUT, or -1 on an error or a server stop. */
 ssize_t tailhttp_recv_interruptible(tailhttp_conn_t *conn, void *buf, size_t len, int timeout_ms);
+/* Returns buffered request bytes first and otherwise the same as tailhttp_recv_interruptible(). */
+ssize_t tailhttp_recv_more(tailhttp_conn_t *conn, void *dst, size_t max_len, int timeout_ms);
+bool tailhttp_connection_has_token(const tailhttp_req_t *req, const char *token);
 void tailhttp_free_req(tailhttp_req_t *req);
 parse_status_t tailhttp_parse_request_head(tailhttp_conn_t *conn, tailhttp_req_t *req);
