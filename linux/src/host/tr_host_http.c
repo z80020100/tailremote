@@ -368,11 +368,14 @@ static void host_handle_request(tr_host_t *host, tailhttp_conn_t *conn,
         }
     }
 
-    /* Enforce Origin match on state-changing API requests */
-    if (strcmp(req->method, "POST") == 0 || strcmp(req->method, "DELETE") == 0 ||
+    /* Enforce Origin match on state-changing API requests and on WebSockets */
+    bool websocket = tailhttp_wants_websocket(req);
+    if (websocket || strcmp(req->method, "POST") == 0 || strcmp(req->method, "DELETE") == 0 ||
         strcmp(req->method, "PUT") == 0 || strcmp(req->method, "PATCH") == 0) {
         const char *origin = tailhttp_header(req, "Origin");
-        if (!tailhttp_origin_matches(origin, expected_origin)) {
+        /* A browser lets a page of any origin open a WebSocket but always names that origin */
+        bool missing = !origin || !origin[0];
+        if ((websocket && missing) || !tailhttp_origin_matches(origin, expected_origin)) {
             tailhttp_send_error(conn, 403, "Open this action from TailRemote.", NULL, false);
             return;
         }

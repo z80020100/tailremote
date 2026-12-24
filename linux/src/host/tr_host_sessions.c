@@ -6,6 +6,8 @@
 #include <string.h>
 
 #define TR_VDISP_CREATE_LEASE_MS      30000ULL
+#define TR_VIEWER_PING_MS             1000
+#define TR_VIEWER_TIMEOUT_MS          8000
 
 bool tr_host_parse_valid_fps(const tr_jv_t *v, int *out) {
     if (!tr_jv_is_int(v)) return false;
@@ -86,9 +88,83 @@ static tr_session_t *find_session_locked(tr_host_t *host, const char *sid, const
     return NULL;
 }
 
+static bool end_session(tr_host_t *host, const char *sid, const char *owner) {
+    pthread_mutex_lock(&host->mu);
+    tr_session_t *s = find_session_locked(host, sid, owner);
+    if (!s) {
+        pthread_mutex_unlock(&host->mu);
+        return false;
+    }
+    tr_host_detach_session_locked(host, s);
+    tr_host_refresh_idle_inhibit_locked(host);
+    bool need_wake = tr_host_update_idle_state_locked(host);
+    pthread_mutex_unlock(&host->mu);
+    tr_host_sync_sleep_inhibit(host);
+    tr_host_teardown_session_resources(s);
+    if (need_wake) tr_host_wake_reaper(host);
+    return true;
+}
+
+static int write_to_viewer(void *userdata, const uint8_t *data, size_t len) {
+    return tailhttp_upgraded_stream_write((tailhttp_upgraded_stream_t *)userdata, data, len) ? 0 : -1;
+}
+
+/* Returns when the viewer is gone or another thread ended the session. */
+static void receive_from_viewer(tr_viewer_reader_t *reader, tailhttp_upgraded_stream_t *connection) {
+    const tailrtc_stream_io_t io = { .user_data = connection, .write = write_to_viewer };
+    pthread_mutex_lock(&reader->mu);
+    bool open = reader->session && tailrtc_start_stream(reader->session->rtc, &io) == 0;
+    pthread_mutex_unlock(&reader->mu);
+
+    uint8_t buf[16384];
+    int silent_ms = 0;
+    while (open) {
+        ssize_t n = tailhttp_upgraded_stream_read(connection, buf, sizeof(buf), TR_VIEWER_PING_MS);
+        silent_ms = n == 0 ? silent_ms + TR_VIEWER_PING_MS : 0;
+        if (n < 0 || silent_ms >= TR_VIEWER_TIMEOUT_MS) return;
+        pthread_mutex_lock(&reader->mu);
+        tailrtc_t *rtc = reader->session ? reader->session->rtc : NULL;
+        open = (n == 0 ? tailrtc_stream_ping(rtc) : tailrtc_stream_receive(rtc, buf, (size_t)n)) == 0;
+        pthread_mutex_unlock(&reader->mu);
+    }
+}
+
+static void handle_session_socket(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp_req_t *req,
+                                  const char *sid, const char *owner) {
+    pthread_mutex_lock(&host->mu);
+    tr_session_t *s = find_session_locked(host, sid, owner);
+    bool awaits_viewer = s && s->stream_mode && !s->viewer_reader;
+    pthread_mutex_unlock(&host->mu);
+    if (!awaits_viewer) {
+        tailhttp_send_error(conn, 404, "Session closed", NULL, false);
+        return;
+    }
+    tailhttp_upgraded_stream_t *connection = tailhttp_upgrade_websocket(conn, req);
+    if (!connection) return;
+
+    tr_viewer_reader_t reader = { .mu = PTHREAD_MUTEX_INITIALIZER, .session_ended = PTHREAD_COND_INITIALIZER };
+    pthread_mutex_lock(&host->mu);
+    s = find_session_locked(host, sid, owner);
+    bool attached = s && !s->viewer_reader;
+    if (attached) {
+        reader.session = s;
+        s->viewer_reader = &reader;
+    }
+    pthread_mutex_unlock(&host->mu);
+    if (attached) {
+        receive_from_viewer(&reader, connection);
+        end_session(host, sid, owner);
+        /* Another thread that ended the session can still use the reader and the connection. */
+        pthread_mutex_lock(&reader.mu);
+        while (reader.session) pthread_cond_wait(&reader.session_ended, &reader.mu);
+        pthread_mutex_unlock(&reader.mu);
+    }
+    tailhttp_upgraded_stream_destroy(connection);
+}
+
 void tr_host_handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,
                                    const tailhttp_req_t *req, bool is_direct_req) {
-    /* Path: /api/sessions/<id>[/stats|/audio|/stream|/display] */
+    /* Path: /api/sessions/<id>[/socket|/stats|/audio|/stream|/display] */
     const char *rest = req->path + strlen("/api/sessions/");
     const char *slash = strchr(rest, '/');
     char sid[64];
@@ -110,22 +186,16 @@ void tr_host_handle_session_routes(tr_host_t *host, tailhttp_conn_t *conn,
     tr_host_get_caller_ip(host, req, is_direct_req, owner, sizeof(owner));
 
     if (strcmp(req->method, "DELETE") == 0 && sub[0] == '\0') {
-        bool need_wake = false;
-        pthread_mutex_lock(&host->mu);
-        tr_session_t *s = find_session_locked(host, sid, owner);
-        if (!s) {
-            pthread_mutex_unlock(&host->mu);
+        if (!end_session(host, sid, owner)) {
             tailhttp_send_error(conn, 404, "Session closed", NULL, false);
             return;
         }
-        tr_host_detach_session_locked(host, s);
-        tr_host_refresh_idle_inhibit_locked(host);
-        need_wake = tr_host_update_idle_state_locked(host);
-        pthread_mutex_unlock(&host->mu);
-        tr_host_sync_sleep_inhibit(host);
-        tr_host_teardown_session_resources(s);
-        if (need_wake) tr_host_wake_reaper(host);
         tailhttp_send_json(conn, 200, "{}", 2, NULL);
+        return;
+    }
+
+    if (strcmp(req->method, "GET") == 0 && strcmp(sub, "/socket") == 0) {
+        handle_session_socket(host, conn, req, sid, owner);
         return;
     }
 

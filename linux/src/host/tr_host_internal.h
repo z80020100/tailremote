@@ -39,6 +39,13 @@ typedef struct {
     uint64_t window_start_ms;
 } auth_fail_entry_t;
 
+/* The request thread that receives from the viewer of a stream-mode session. */
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t session_ended;
+    struct tr_session *session;
+} tr_viewer_reader_t;
+
 typedef struct tr_session {
     bool in_use;
     char id[40];
@@ -51,6 +58,7 @@ typedef struct tr_session {
     uint32_t max_bitrate_bps;
     bool show_cursor;
     bool audio_enabled;
+    bool stream_mode;
     tr_codec_t codec;
     tr_capture_limits_t capture_limits;
     uint32_t max_capture_width;
@@ -59,6 +67,7 @@ typedef struct tr_session {
 
     struct tr_host *host;
     tailrtc_t *rtc;
+    tr_viewer_reader_t *viewer_reader;
     tr_capture_t *cap;
     tr_encoder_t *enc;
     tr_audio_t *audio;

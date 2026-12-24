@@ -586,11 +586,33 @@ if(BUILD_TESTING)
 
   add_executable(test_stream_socket
     tests/test_stream_socket.c
+    src/host/tr_host.c
+    src/host/tr_host_http.c
+    src/host/tr_host_media.c
+    src/host/tr_host_offer.c
+    src/host/tr_host_sessions.c
+    src/mdns/tr_mdns.c
+    src/util/tr_curl.c
+    src/tr_tailscale.c
+    src/tr_settings.c
     src/tr_json.c
+    src/tr_proc.c
+    src/util/tr_proc_spawn.c
   )
-  target_compile_definitions(test_stream_socket PRIVATE _GNU_SOURCE)
-  target_compile_options(test_stream_socket PRIVATE -Wall -Wextra -Werror)
-  target_link_libraries(test_stream_socket PRIVATE tailhttp pthread)
+  target_include_directories(test_stream_socket PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${TR_SHARED_DIR}"
+  )
+  target_compile_definitions(test_stream_socket PRIVATE
+    TAILREMOTE_VERSION="${TAILREMOTE_VERSION}"
+    _GNU_SOURCE
+  )
+  target_compile_options(test_stream_socket PRIVATE
+    -Wall -Wextra -Werror
+    $<$<C_COMPILER_ID:GNU>:-Wno-format-truncation>
+  )
+  target_link_libraries(test_stream_socket PRIVATE tailhttp tailrtc dl pthread m)
   add_test(NAME test_stream_socket COMMAND test_stream_socket)
 
   find_package(Python3 COMPONENTS Interpreter QUIET)

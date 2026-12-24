@@ -113,7 +113,8 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
 
     const char *offer_sdp = tr_jv_str(tr_jv_get(body, "sdp"), NULL);
     const char *display_id = tr_jv_str(tr_jv_get(body, "displayID"), NULL);
-    if (!offer_sdp || !offer_sdp[0] || !display_id || !display_id[0]) {
+    bool stream_mode = strcmp(tr_jv_str(tr_jv_get(body, "transport"), ""), "stream") == 0;
+    if ((!stream_mode && (!offer_sdp || !offer_sdp[0])) || !display_id || !display_id[0]) {
         tr_json_free(body);
         tailhttp_send_error(conn, 400, "Missing sdp or displayID", NULL, false);
         return;
@@ -326,6 +327,7 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
     s->target_bitrate_bps = max_bps > 12000000u ? 12000000u : max_bps;
     s->show_cursor = show_cursor;
     s->audio_enabled = want_audio;
+    s->stream_mode = stream_mode;
     s->host = host;
     s->created_ms = tr_host_now_ms();
     pthread_mutex_init(&s->media_mu, NULL);
@@ -357,9 +359,12 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
         tailrtc_set_preferred_codec(s->rtc, "H264");
     }
 
-    char answer_sdp[16384];
-    int rc = tailrtc_handle_offer(s->rtc, offer_sdp, host_ips, ip_count,
+    char answer_sdp[16384] = "";
+    int rc = 0;
+    if (!stream_mode) {
+        rc = tailrtc_handle_offer(s->rtc, offer_sdp, host_ips, ip_count,
                                   answer_sdp, sizeof(answer_sdp));
+    }
     tr_json_free(body);
 
     if (rc != 0) {
@@ -486,7 +491,7 @@ void tr_host_handle_offer(tr_host_t *host, tailhttp_conn_t *conn, const tailhttp
     tr_jb_init(&jb, strlen(answer_sdp) + 128);
     tr_jb_obj_begin(&jb);
     tr_jb_kv_str(&jb, "sessionID", sid_copy);
-    tr_jb_kv_str(&jb, "sdp", answer_sdp);
+    if (!stream_mode) tr_jb_kv_str(&jb, "sdp", answer_sdp);
     tr_jb_obj_end(&jb);
     size_t jlen = 0;
     char *json = tr_jb_take(&jb, &jlen);

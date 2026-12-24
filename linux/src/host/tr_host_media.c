@@ -41,7 +41,7 @@ static void on_encoded_packet(const tr_encoded_pkt_t *pkt, void *userdata) {
     vf.rtp_timestamp_90khz = rtp_ts;
     vf.is_keyframe = pkt->is_keyframe ? 1 : 0;
 
-    tailrtc_send_video_frame_ex(s->rtc, &vf);
+    if (tailrtc_send_video_frame_ex(s->rtc, &vf) == 0) atomic_store(&s->force_idr, true);
     atomic_fetch_add(&s->frames_encoded, 1);
     s->total_encode_sec += pkt->encode_ms / 1000.0;
 }
@@ -195,10 +195,18 @@ static void on_rtc_disconnected(void *userdata) {
     tr_host_sync_sleep_inhibit(s->host);
 }
 
+static void request_redraw(tr_session_t *s) {
+    pthread_mutex_lock(&s->media_mu);
+    if (s->cap) tr_capture_request_settle(s->cap);
+    pthread_mutex_unlock(&s->media_mu);
+}
+
 static void on_rtc_request_keyframe(void *userdata) {
     tr_session_t *s = (tr_session_t *)userdata;
     if (!s) return;
     atomic_store(&s->force_idr, true);
+    /* A WebRTC viewer asks again a few seconds after each redraw of a still screen. */
+    if (s->stream_mode) request_redraw(s);
 }
 
 static void on_rtc_target_bitrate(void *userdata, uint32_t bitrate_bps) {
@@ -314,9 +322,7 @@ void tr_host_media_on_datachannel_message(tr_session_t *s, const uint8_t *data, 
 
     if (len == 16 && memcmp(data, "request-keyframe", 16) == 0) {
         atomic_store(&s->force_idr, true);
-        pthread_mutex_lock(&s->media_mu);
-        if (s->cap) tr_capture_request_settle(s->cap);
-        pthread_mutex_unlock(&s->media_mu);
+        request_redraw(s);
         return;
     }
     if (len == 11 && memcmp(data, "video-ready", 11) == 0) {
@@ -377,9 +383,17 @@ void tr_host_teardown_session_resources(tr_session_t *s) {
         tr_capture_stop(cap);
         tr_capture_destroy(cap);
     }
+    tr_viewer_reader_t *reader = s->viewer_reader;
+    /* tailrtc_destroy() must not run during a tailrtc_stream_receive() call. */
+    if (reader) pthread_mutex_lock(&reader->mu);
     if (s->rtc) {
         tailrtc_destroy(s->rtc);
         s->rtc = NULL;
+    }
+    if (reader) {
+        reader->session = NULL;
+        pthread_cond_signal(&reader->session_ended);
+        pthread_mutex_unlock(&reader->mu);
     }
     if (s->input) {
         tr_input_destroy(s->input);
